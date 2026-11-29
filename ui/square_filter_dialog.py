@@ -492,7 +492,7 @@ class AIHubFilterDialog(QDialog):
         self.provider_data_map: Dict[str, Dict[str, Any]] = {}
         self.excluded_providers = {c for c in (self.aihub_client.get_excluded_providers() or []) if not is_banned_provider(c)}
 
-        if not self.aihub_client.cached_data:
+        if not self.aihub_client.cached_data and not hasattr(parent, "aihub_snapshot_updated"):
             try:
                 self.aihub_client.fetch_data()
             except Exception:
@@ -915,11 +915,53 @@ class AIHubFilterDialog(QDialog):
         c_layout.setContentsMargins(2, 2, 2, 2)
         c_layout.setSpacing(4)
 
-        all_providers = (self.aihub_client.cached_data or {}).get("all_providers", [])
-        all_providers = [p for p in all_providers if not is_banned_provider(p.get("code", ""), p)]
-        all_providers = sorted(all_providers, key=lambda x: x["code"].lower())
-        cur_selected = set(self.aihub_client.get_selected_providers() or [])
+        self.provider_layout = c_layout
+        c_layout.addStretch()
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
 
+        # Footer
+        footer = QHBoxLayout()
+        self.count_lbl = QLabel("")
+        self.count_lbl.setStyleSheet("font-size: 10px; color: #94A3B8;")
+        self.refresh_provider_list(self.aihub_client.cached_data or {})
+        footer.addWidget(self.count_lbl)
+        footer.addStretch()
+
+        btn_save = QPushButton("保存并应用")
+        btn_save.setCursor(Qt.PointingHandCursor)
+        btn_save.setStyleSheet("""
+            QPushButton {
+                background: #10B981;
+                color: #FFFFFF;
+                border: none;
+                border-radius: 5px;
+                padding: 4px 16px;
+                font-size: 11px;
+                font-weight: 700;
+            }
+            QPushButton:hover {
+                background: #059669;
+            }
+        """)
+        btn_save.clicked.connect(self.save_and_apply)
+        footer.addWidget(btn_save)
+        layout.addLayout(footer)
+
+        root.addWidget(container)
+
+    def refresh_provider_list(self, data):
+        new_providers = [
+            p for p in data.get("all_providers", [])
+            if p.get("code") not in self.provider_row_frames
+            and not is_banned_provider(p.get("code", ""), p)
+        ]
+        if new_providers:
+            selected = set(self.aihub_client.get_selected_providers() or [])
+            self._add_provider_rows(sorted(new_providers, key=lambda p: p["code"].casefold()), selected)
+        self._apply_row_visibility()
+
+    def _add_provider_rows(self, all_providers, cur_selected):
         for p in all_providers:
             code = p["code"]
             self.provider_data_map[code] = p
@@ -1012,7 +1054,7 @@ class AIHubFilterDialog(QDialog):
             # Provider Code Label + Gray Description Note
             detail = (p.get("public_detail") or "").strip()
             is_on = bool(p.get("available", True)) and bool(p.get("visible_in_hall", True))
-            off_tag = "" if is_on else " <span style='font-size: 8px; color: #EF4444; font-weight: 700;'>[已下架]</span>"
+            off_tag = "" if is_on else " <span style='font-size: 8px; color: #EF4444; font-weight: 700;'>[暂不可用]</span>"
             rank_badge = ""
             if code in self.current_page_rank:
                 r_num = self.current_page_rank[code]
@@ -1145,41 +1187,7 @@ class AIHubFilterDialog(QDialog):
             rev_lbl.setToolTip(rev_tip)
             r_lay.addWidget(rev_lbl)
 
-            c_layout.addWidget(row)
-
-        c_layout.addStretch()
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
-
-        # Footer
-        footer = QHBoxLayout()
-        self.count_lbl = QLabel("")
-        self.count_lbl.setStyleSheet("font-size: 10px; color: #94A3B8;")
-        self.update_count_label()
-        footer.addWidget(self.count_lbl)
-        footer.addStretch()
-
-        btn_save = QPushButton("保存并应用")
-        btn_save.setCursor(Qt.PointingHandCursor)
-        btn_save.setStyleSheet("""
-            QPushButton {
-                background: #10B981;
-                color: #FFFFFF;
-                border: none;
-                border-radius: 5px;
-                padding: 4px 16px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QPushButton:hover {
-                background: #059669;
-            }
-        """)
-        btn_save.clicked.connect(self.save_and_apply)
-        footer.addWidget(btn_save)
-        layout.addLayout(footer)
-
-        root.addWidget(container)
+            self.provider_layout.insertWidget(self.provider_layout.count() - 1, row)
 
     def _apply_row_visibility(self):
         only_current = hasattr(self, "cb_only_current") and self.cb_only_current.isChecked()
@@ -1342,6 +1350,9 @@ class AIHubFilterDialog(QDialog):
         try:
             from ui.history_timeline_dialog import AIHubHistoryDialog
             dlg = AIHubHistoryDialog(self.aihub_client, initial_code=code, initial_dimension=dimension, parent=self)
+            snapshot_updated = getattr(self.parent(), "aihub_snapshot_updated", None)
+            if snapshot_updated is not None:
+                snapshot_updated.connect(dlg.refresh_history)
             dlg.exec_()
         except Exception as e:
             print("Error opening history dialog:", e)

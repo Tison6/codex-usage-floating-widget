@@ -113,7 +113,7 @@ class TimelineCanvas(QWidget):
             return self.brush_no_data
         if status == "passed":
             return self.brush_passed
-        if status == "suspected":
+        if status in ("suspected", "inconclusive"):
             return self.brush_suspected
         if status in ("wrong", "failed"):
             return self.brush_wrong
@@ -244,7 +244,7 @@ class TimelineCanvas(QWidget):
             return COLOR_FUTURE
         if status == "passed":
             return COLOR_PASSED
-        elif status == "suspected":
+        elif status in ("suspected", "inconclusive"):
             return COLOR_SUSPECTED
         elif status in ("wrong", "failed"):
             return COLOR_WRONG
@@ -428,7 +428,7 @@ class AIHubHistoryDialog(QDialog):
         self.all_providers = []
         if self.aihub_client.cached_data:
             self.all_providers = self.aihub_client.cached_data.get("all_providers", [])
-        if not self.all_providers:
+        if not self.all_providers and not hasattr(parent, "aihub_snapshot_updated") and not hasattr(parent, "refresh_provider_list"):
             try:
                 data = self.aihub_client.fetch_data()
                 self.all_providers = data.get("all_providers", [])
@@ -449,7 +449,7 @@ class AIHubHistoryDialog(QDialog):
         self._image_manager.image_loaded.connect(self._on_preview_image)
         self._image_manager.image_failed.connect(self._on_preview_image_failed)
         self.finished.connect(self._disconnect_previews)
-        self.load_data()
+        self.refresh_history({"all_providers": self.all_providers})
 
     def init_window(self):
         self.setWindowTitle("AIHub 探针实测与质量历史 (24h时间轴)")
@@ -517,16 +517,6 @@ class AIHubHistoryDialog(QDialog):
                 padding: 3px;
             }
         """)
-        for p in self.all_providers:
-            code = p.get("code", "")
-            det = p.get("detection_dot", "")
-            candy = p.get("candy_dot", "")
-            self.combo_provider.addItem(f"{det}{candy} {code}", code)
-
-        # Set initial selection
-        idx = self.combo_provider.findData(self.current_code)
-        if idx >= 0:
-            self.combo_provider.setCurrentIndex(idx)
         self.combo_provider.currentIndexChanged.connect(self._on_provider_changed)
         header.addWidget(self.combo_provider)
 
@@ -761,7 +751,7 @@ class AIHubHistoryDialog(QDialog):
         # Legend dots
         legend_items = [
             ("🟢", "#10B981", "通过 / 答案正确 (21)"),
-            ("🟠", "#F59E0B", "疑似 / 存疑"),
+            ("🟠", "#F59E0B", "疑似 / 证据不足"),
             ("🔴", "#EF4444", "未通过 / 答案错误"),
             ("⚪", "#94A3B8", "已查询，无本时段结果"),
             ("⬛", "#1E293B", "未采样 / 未来"),
@@ -797,6 +787,24 @@ class AIHubHistoryDialog(QDialog):
 
         root.addWidget(container)
 
+    def refresh_history(self, data):
+        self.all_providers = data.get("all_providers", [])
+        self.combo_provider.blockSignals(True)
+        self.combo_provider.clear()
+        for provider in self.all_providers:
+            code = provider["code"]
+            self.combo_provider.addItem(
+                f'{provider.get("detection_dot", "")}{provider.get("candy_dot", "")} {code}', code
+            )
+        index = self.combo_provider.findData(self.current_code)
+        if index < 0 and self.current_code:
+            self.combo_provider.addItem(self.current_code, self.current_code)
+            index = self.combo_provider.count() - 1
+        self.combo_provider.setCurrentIndex(max(0, index))
+        self.current_code = self.combo_provider.currentData() or ""
+        self.combo_provider.blockSignals(False)
+        self.load_data()
+
     def load_data(self):
         self.cb_exclude.blockSignals(True)
         self.cb_exclude.setChecked(self.current_code in self.aihub_client.get_excluded_providers())
@@ -818,7 +826,7 @@ class AIHubHistoryDialog(QDialog):
         cached_provider = next((p for p in self.all_providers if p.get("code") == self.current_code), {})
         detail = (prov.get("public_detail") or cached_provider.get("public_detail") or "").strip()
         self.lbl_provider_detail.setText(detail or "暂无供应商说明")
-        if self._preview_code != self.current_code:
+        if self._preview_code != self.current_code or self._preview_group != (prov or cached_provider).get("group_id"):
             self._load_previews({**cached_provider, **prov})
         det_dot = prov.get("detection_dot", "⚪")
         det_lbl = prov.get("detection_label", "未检")
@@ -991,7 +999,7 @@ class AIHubHistoryDialog(QDialog):
         model = slot.get("model", "")
         reason = slot.get("reason", "")
 
-        det_color = "#10B981" if det_st == "passed" else ("#F59E0B" if det_st == "suspected" else ("#EF4444" if det_st in ("wrong", "failed") else "#64748B"))
+        det_color = "#10B981" if det_st == "passed" else ("#F59E0B" if det_st in ("suspected", "inconclusive") else ("#EF4444" if det_st in ("wrong", "failed") else "#64748B"))
         candy_color = "#10B981" if candy_st == "correct" else ("#EF4444" if candy_st == "wrong" else "#64748B")
 
         ans_desc = f"(回答: {candy_ans})" if candy_ans else ""

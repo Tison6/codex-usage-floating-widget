@@ -76,7 +76,7 @@ def is_banned_provider(code: str, item: Optional[Dict[str, Any]] = None) -> bool
     """
     Check if a provider should be strictly filtered out and never appear anywhere.
     Banned rules per user instruction:
-    - 已下架: available=False, visible_in_hall=False, bool(error_category), or '已下架'/'下架' in text/code
+    - 已下架: visible_in_hall=False, or '已下架'/'下架' in text/code
     - kimi: 'kimi', 'moonshot' in code, public_detail, or platform
     - gemini: 'gemini', 'google' in code, public_detail, or platform
     - DS: DeepSeek line (DS as standalone token or 'deepseek')
@@ -90,14 +90,8 @@ def is_banned_provider(code: str, item: Optional[Dict[str, Any]] = None) -> bool
     it = item if isinstance(item, dict) else {}
 
     # 1. 已下架 (Unlisted / Offline / Off-shelf)
-    avail = it.get("available")
-    if avail is False or avail == 0:
-        return True
     visible = it.get("visible_in_hall")
     if visible is False or visible == 0:
-        return True
-    err = it.get("error_category")
-    if bool(err):
         return True
 
     detail = str(it.get("public_detail") or "").strip()
@@ -363,7 +357,7 @@ class AIHubClient:
             timestamp = record.get("t", 0)
             match = next(
                 (item for item in reversed(history[-6:])
-                 if abs(item.get("t", 0) - timestamp) < 180),
+                 if item.get("t", 0) == timestamp),
                 None,
             )
             if match is not None:
@@ -376,29 +370,23 @@ class AIHubClient:
         timestamp = int(record.get("t", 0))
         try:
             conn = sqlite3.connect(self.metrics_history_db, timeout=5)
-            recent = conn.execute(
-                "SELECT timestamp, payload FROM metrics_history "
-                "WHERE code = ? ORDER BY timestamp DESC LIMIT 6",
-                (code,),
-            ).fetchall()
-            target_timestamp = timestamp
+            previous = conn.execute(
+                "SELECT payload FROM metrics_history WHERE code = ? AND timestamp = ?",
+                (code, timestamp),
+            ).fetchone()
             merged = dict(record)
-            for old_timestamp, old_payload in recent:
-                if abs(old_timestamp - timestamp) < 180:
-                    target_timestamp = old_timestamp
-                    try:
-                        old_record = self._decode_history_payload(old_payload)
-                        if isinstance(old_record, dict):
-                            old_record.update(record)
-                            merged = old_record
-                    except Exception:
-                        pass
-                    break
+            if previous:
+                try:
+                    old_record = self._decode_history_payload(previous[0])
+                    if isinstance(old_record, dict) and not str(old_record.get("det_r", "")).startswith("鹈鹕测图:"):
+                        merged = {**old_record, **record}
+                except (TypeError, ValueError, zlib.error):
+                    pass
 
             conn.execute(
                 "INSERT INTO metrics_history(code, timestamp, payload) VALUES (?, ?, ?) "
                 "ON CONFLICT(code, timestamp) DO UPDATE SET payload = excluded.payload",
-                (code, target_timestamp, self._encode_history_payload(merged)),
+                (code, timestamp, self._encode_history_payload(merged)),
             )
             conn.execute(
                 "DELETE FROM metrics_history WHERE code = ? AND timestamp NOT IN "
@@ -606,6 +594,7 @@ class AIHubClient:
         if not force and self.cached_data and (now - self.last_fetch_time < 30):
             return self.cached_data
 
+        self.last_error = ""
         self.ensure_authenticated()
 
         ranges = ["1h", "6h", "24h", "7d"]
@@ -619,15 +608,18 @@ class AIHubClient:
                     if self.ensure_authenticated(force=True):
                         resp = self.session.get(url, timeout=timeout)
                 if resp.status_code == 200:
-                    return r, resp.json().get("data", {}).get("items", [])
+                    data = resp.json().get("data") or {}
+                    if isinstance(data.get("items"), list):
+                        return r, data["items"]
             except Exception:
                 pass
-            return r, []
+            return r, None
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
                 for r, items in executor.map(_fetch_range, ranges):
-                    range_results[r] = items
+                    if items is not None:
+                        range_results[r] = items
         except Exception as e:
             self.last_error = f"获取 AIHub 列表失败: {e}"
 
@@ -636,9 +628,13 @@ class AIHubClient:
             for r, items in range_results.items()
         }
 
-        providers_raw = range_results.get("1h") or range_results.get("24h") or range_results.get("6h") or range_results.get("7d") or []
-        if not providers_raw and not self.last_error:
-            self.last_error = "AIHub 数据为空或请求超时"
+        providers_by_code = {}
+        for r in ranges:
+            for code, item in range_data.get(r, {}).items():
+                providers_by_code.setdefault(code, item)
+        if not providers_by_code:
+            self.last_error = self.last_error or "AIHub 数据为空或请求超时"
+            return {**(self.cached_data or {}), "success": False, "error": self.last_error}
 
         stats_by_code = {}
         try:
@@ -692,16 +688,13 @@ class AIHubClient:
                 return float(eff), f"{float(eff):.2f}"
             return None, "--"
 
-        for it in providers_raw:
-            code = it.get("code", "")
-            if not code:
-                continue
+        for code, it in providers_by_code.items():
 
-            # Strictly eliminate banned & offline providers: 已下架, kimi, gemini, DS, GLM, Grok, 带bug
+            # Keep listed providers searchable during temporary probe errors.
             if is_banned_provider(code, it):
                 continue
 
-            item_1h = range_data.get("1h", {}).get(code, it)
+            item_1h = range_data.get("1h", {}).get(code, {})
             item_6h = range_data.get("6h", {}).get(code, {})
             item_24h = range_data.get("24h", {}).get(code, {})
             item_7d = range_data.get("7d", {}).get(code, {})
@@ -793,7 +786,14 @@ class AIHubClient:
                 ref_cache_val = None
 
             # Detection media / image
-            dm = it.get("detection_media") or {}
+            snapshots = [index[code] for index in range_data.values() if code in index]
+            detections = [entry.get("model_detection") or {} for entry in snapshots]
+            md = max(detections, key=lambda entry: (
+                parse_iso_timestamp(entry.get("detected_at")) or 0,
+                bool(entry.get("status")),
+                bool((entry.get("presentation") or {}).get("text")),
+            ))
+            dm = next((entry["detection_media"] for entry in snapshots if entry.get("detection_media")), {})
             pres = dm.get("presentation") or {}
             img = pres.get("image") or {}
             img_url = img.get("url")
@@ -803,20 +803,22 @@ class AIHubClient:
                 full_img_url = f"{self.BASE_URL}/api/v2/public/providers/{group_id}/images"
 
             # Model verification / detection (是否通过 / 疑似 / 其他)
-            md = it.get("model_detection") or {}
             md_status = md.get("status")
             md_model = md.get("model", "")
             md_reason = md.get("user_reason", "")
             detected_at_raw = md.get("detected_at")
-            md_time = format_iso_timestamp(detected_at_raw)
+            probe_ts = parse_iso_timestamp(detected_at_raw)
+            md_time = format_iso_timestamp(detected_at_raw) if probe_ts else ""
 
             # Candy question test (糖果题: 21 为正确，其他为错误)
-            candy_text = (md.get("presentation") or {}).get("text") or (pres.get("text")) or {}
+            model_presentation = md.get("presentation") or {}
+            candy_text = model_presentation.get("text") or pres.get("text") or {}
+            candy_ts = probe_ts if model_presentation.get("text") else parse_iso_timestamp(dm.get("published_at"))
             candy_ans = str(candy_text.get("answer") or "").strip()
             candy_res = candy_text.get("result")
 
-            if candy_ans:
-                if candy_ans == "21" or candy_res is True:
+            if candy_ans or isinstance(candy_res, bool):
+                if candy_res is True or (candy_res is None and candy_ans == "21"):
                     candy_status = "correct"
                     candy_label = "21"
                     candy_color = "#10B981"
@@ -852,7 +854,7 @@ class AIHubClient:
                 if md_time:
                     det_tip += f"\n检测时间: {md_time}"
             elif md_status == "insufficient_evidence":
-                det_status = "other"
+                det_status = "inconclusive"
                 det_label = "待定"
                 det_color = "#64748B"
                 det_dot = "⚪"
@@ -860,7 +862,7 @@ class AIHubClient:
                 if md_time:
                     det_tip += f"\n检测时间: {md_time}"
             elif md_status == "detection_failed":
-                det_status = "other"
+                det_status = "failed"
                 det_label = "失败"
                 det_color = "#64748B"
                 det_dot = "⚪"
@@ -872,11 +874,8 @@ class AIHubClient:
                 det_dot = "⚪"
                 det_tip = "模型检测: ⚪ 未配置 / 暂无检测数据"
 
-            # Parse probe timestamp for accurate historical timeline slotting
-            probe_ts = parse_iso_timestamp(detected_at_raw) or int(now)
-
             # Persist reading to metrics history
-            if has_sr or has_cache or eff_mult_val is not None or det_status or candy_status:
+            if probe_ts and (det_status != "other" or (candy_status != "none" and candy_ts == probe_ts)):
                 rec = {"t": probe_ts}
                 if eff_mult_val is not None:
                     rec["eff"] = round(eff_mult_val, 4)
@@ -893,21 +892,17 @@ class AIHubClient:
                         rec["det_r"] = md_reason
                     if md_time:
                         rec["det_t"] = md_time
-                elif det_status == "other":
-                    rec["det"] = "other"
-                    rec["det_lbl"] = det_label
-                if candy_status and candy_status != "none":
+                if candy_status != "none" and candy_ts == probe_ts:
                     rec["candy"] = candy_status
                     rec["candy_ans"] = candy_ans
-                elif candy_status == "none":
-                    rec["candy"] = "none"
 
-                if len(rec) > 1:
-                    self._history_upsert(code, rec)
+                self._history_upsert(code, rec)
+            if candy_ts and candy_ts != probe_ts and candy_status != "none":
+                self._history_upsert(code, {"t": candy_ts, "candy": candy_status, "candy_ans": candy_ans})
 
             if not is_avail or not visible_in_hall:
-                off_reason = f"探针异常: {error_cat}" if error_cat else "官方大厅未在架/离线"
-                det_tip += f"\n⚠️ [官网状态]: 当前大厅已下架 ({off_reason})"
+                off_reason = f"探针异常: {error_cat}" if error_cat else "暂不可用"
+                det_tip += f"\n⚠️ [官网状态]: {off_reason}"
 
             # Check codex-auto-review model support (审阅)
             group_models = it.get("group_models", []) or []
@@ -1027,6 +1022,7 @@ class AIHubClient:
                 monitored_rows = [
                     p for p in all_parsed_providers
                     if p["code"] not in excluded_codes
+                    and p["is_online"]
                     and p["has_success_rate"]
                     and p["has_cache_rate"]
                     and (p["rate_multiplier"] <= DEFAULT_FILTER_MAX_NOM or (p["effective_multiplier"] is not None and p["effective_multiplier"] <= DEFAULT_FILTER_MAX_EFF))
@@ -1219,23 +1215,20 @@ class AIHubClient:
                 i_start = bisect.bisect_left(timestamps, s_start_ts)
                 i_end = bisect.bisect_left(timestamps, s_end_ts)
 
-                sample = None
-                if i_start < i_end:
-                    slot_center = (s_start_ts + s_end_ts) / 2
-                    sample = min(history_list[i_start:i_end], key=lambda record: abs(record.get("t", 0) - slot_center))
-                observed = bisect.bisect_left(observations, s_start_ts) < bisect.bisect_left(observations, s_end_ts)
-                missing_status = "no_data" if observed or sample else "unobserved"
-                record = sample or {}
-                s_det = record.get("det", "none")
-                s_candy = record.get("candy", "none")
-                if s_det in ("none", "other"):
-                    s_det = missing_status
-                if s_candy == "none":
-                    s_candy = missing_status
-                s_candy_ans = record.get("candy_ans", "")
-                s_model = record.get("det_m", "")
-                s_reason = record.get("det_r", "")
-                sample_time_str = record.get("det_t") or (datetime.fromtimestamp(record["t"]).strftime("%m-%d %H:%M:%S") if sample else "")
+                records = history_list[i_start:i_end]
+                model_results = ("passed", "suspected", "wrong", "failed", "inconclusive")
+                model_record = next((r for r in reversed(records) if r.get("det") in model_results), {})
+                candy_record = next((r for r in reversed(records) if r.get("candy") in ("correct", "wrong")), {})
+                record = model_record or candy_record or (records[-1] if records else {})
+                observation_idx = bisect.bisect_left(observations, s_start_ts)
+                observed = observation_idx < len(observations) and observations[observation_idx] < s_end_ts
+                missing_status = "no_data" if observed or records else "unobserved"
+                s_det = model_record.get("det", missing_status)
+                s_candy = candy_record.get("candy", missing_status)
+                s_candy_ans = candy_record.get("candy_ans", "")
+                s_model = model_record.get("det_m", "")
+                s_reason = model_record.get("det_r", "")
+                sample_time_str = record.get("det_t") or (datetime.fromtimestamp(record["t"]).strftime("%m-%d %H:%M:%S") if record else "")
                 eff_val = record.get("eff")
                 cache_val = record.get("cache")
                 sr_val = record.get("sr")
@@ -1254,8 +1247,11 @@ class AIHubClient:
                     candy_tested_slots += 1
 
                 missing_label = "本时段无新检测结果" if missing_status == "no_data" else "未采样 / 无历史记录"
-                det_lbl = "通过" if s_det == "passed" else ("疑似" if s_det == "suspected" else ("未通过" if s_det in ("wrong", "failed") else missing_label))
-                candy_lbl = "通过 (21)" if s_candy == "correct" else ("未通过" if s_candy == "wrong" else missing_label)
+                det_lbl = {
+                    "passed": "通过", "suspected": "疑似", "wrong": "未通过",
+                    "failed": "检测失败", "inconclusive": "证据不足",
+                }.get(s_det, missing_label)
+                candy_lbl = {"correct": "通过", "wrong": "未通过"}.get(s_candy, missing_label)
 
                 slots.append({
                     "slot_index": s,
@@ -1272,8 +1268,8 @@ class AIHubClient:
                     "eff": eff_val,
                     "cache": cache_val,
                     "sr": sr_val,
-                    "has_sample": bool(sample),
-                    "was_queried": observed,
+                    "has_sample": bool(model_record or candy_record),
+                    "was_queried": observed or bool(records),
                 })
 
             det_rate_str = f"{(det_passed_slots / det_tested_slots * 100):.1f}%" if det_tested_slots > 0 else "--"

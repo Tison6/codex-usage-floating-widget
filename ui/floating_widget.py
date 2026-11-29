@@ -162,6 +162,8 @@ class ToolTipZOrderFilter(QObject):
 class FloatingWidget(QWidget):
     """Frameless translucent desktop floating widget with auto-collapse & instant interaction."""
     
+    aihub_snapshot_updated = pyqtSignal(dict)
+
     def __init__(self, config_manager: ConfigManager):
         super().__init__()
         self.cfg = config_manager
@@ -1209,6 +1211,8 @@ class FloatingWidget(QWidget):
                 visible_data[key] = [row for row in data[key] or [] if row.get("code") not in excluded]
         visible_data["excluded_codes"] = sorted(excluded)
         self.relay_view.update_aihub_data(visible_data)
+        if data.get("success"):
+            self.aihub_snapshot_updated.emit(data)
         if not self.is_mini:
             self._schedule_content_resize()
 
@@ -1265,6 +1269,8 @@ class FloatingWidget(QWidget):
         try:
             from ui.square_filter_dialog import AIHubFilterDialog
             dlg = AIHubFilterDialog(self.aihub_client, parent=self)
+            self.aihub_snapshot_updated.connect(dlg.refresh_provider_list)
+            self.fetch_relay_async()
             dlg.filters_changed.connect(lambda: self.fetch_relay_async(force=True))
             try:
                 dlg.exec_()
@@ -1281,6 +1287,8 @@ class FloatingWidget(QWidget):
         try:
             from ui.history_timeline_dialog import AIHubHistoryDialog
             dlg = AIHubHistoryDialog(self.aihub_client, initial_code=code, initial_dimension=dimension, parent=self)
+            self.aihub_snapshot_updated.connect(dlg.refresh_history)
+            self.fetch_relay_async()
             dlg.filters_changed.connect(self.on_aihub_history_filters_changed)
             try:
                 dlg.exec_()
