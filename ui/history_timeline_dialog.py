@@ -344,6 +344,8 @@ class TimelineCanvas(QWidget):
                 "cache": slot.get("cache"),
                 "sr": slot.get("sr"),
                 "is_future": slot.get("is_future"),
+                "has_sample": slot.get("has_sample", False),
+                "was_queried": slot.get("was_queried", False),
             }
             return f"{d_idx}_{s_idx}", info
 
@@ -364,7 +366,7 @@ class TimelineCanvas(QWidget):
         reason = slot.get("reason", "")
 
         if not slot.get("has_sample"):
-            message = "已查询，未取得该时段的采样结果" if slot.get("was_queried") else "未采样 / 无历史记录，可能未运行或查询未成功"
+            message = "已查询供应商列表，但没有本时段的新检测结果。查询成功不代表上游执行了新检测。" if slot.get("was_queried") else "未采样 / 无历史记录，可能未运行或查询未成功"
             self.setToolTip(f"📅 {date_lbl} [{time_range}]\n{message}")
             return
 
@@ -761,7 +763,7 @@ class AIHubHistoryDialog(QDialog):
             ("🟢", "#10B981", "通过 / 答案正确 (21)"),
             ("🟠", "#F59E0B", "疑似 / 存疑"),
             ("🔴", "#EF4444", "未通过 / 答案错误"),
-            ("⚪", "#94A3B8", "已查询，无结果"),
+            ("⚪", "#94A3B8", "已查询，无本时段结果"),
             ("⬛", "#1E293B", "未采样 / 未来"),
         ]
         for emo, col, desc in legend_items:
@@ -974,7 +976,7 @@ class AIHubHistoryDialog(QDialog):
         if not slot.get("has_sample"):
             self.lbl_inspect_title.setText(f"⏱ {slot.get('display_label', '')} [{slot.get('time_range', '')}]")
             self.lbl_inspect_desc.setText(
-                "已查询供应商，但未取得该时段的检测结果。" if slot.get("was_queried")
+                "已查询供应商列表，但没有本时段的新检测结果。上游可能仍返回较早的结果。" if slot.get("was_queried")
                 else "该时段未采样或无历史记录，可能未运行或查询未成功。"
             )
             return

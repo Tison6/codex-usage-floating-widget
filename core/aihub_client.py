@@ -1253,7 +1253,7 @@ class AIHubClient:
                 elif s_candy == "wrong":
                     candy_tested_slots += 1
 
-                missing_label = "已查询，无采样结果" if missing_status == "no_data" else "未采样 / 无历史记录"
+                missing_label = "本时段无新检测结果" if missing_status == "no_data" else "未采样 / 无历史记录"
                 det_lbl = "通过" if s_det == "passed" else ("疑似" if s_det == "suspected" else ("未通过" if s_det in ("wrong", "failed") else missing_label))
                 candy_lbl = "通过 (21)" if s_candy == "correct" else ("未通过" if s_candy == "wrong" else missing_label)
 
