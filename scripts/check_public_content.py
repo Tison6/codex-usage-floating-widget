@@ -1,20 +1,20 @@
-"""Check staged Git blobs, or the full tracked tree with --all, before publishing."""
+"""Check staged Git blobs or current publishable files before publishing."""
 import argparse
 import ipaddress
 import re
 import subprocess
 import sys
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 
 PATTERNS = {
     "private key": re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
     "access token": re.compile(rb"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-)?[A-Za-z0-9_-]{24,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})"),
-    "credential literal": re.compile(rb"(?i)[\"']?(?:password|passwd|aihub_password|api_key|square_api_key|access_token|refresh_token|client_secret)[\"']?\s*[:=]\s*[\"']([^\"'\r\n]+)[\"']"),
+    "credential literal": re.compile(rb"(?i)(?:[\"'](?:password|passwd|aihub_password|api_key|square_api_key|access_token|refresh_token|client_secret)[\"']|(?:^|\.)(?:_)?(?:password|passwd|aihub_password|api_key|square_api_key|access_token|refresh_token|client_secret))\s*[:=]\s*[\"']([^\"'\r\n]+)[\"']"),
     "password fallback": re.compile(rb"(?i)\.get\(\s*[\"']password[\"']\s*,\s*[\"']([^\"'\r\n]+)[\"']"),
     "personal home path": re.compile(rb"(?i)[A-Z]:[/\\]Users[/\\][^/\\\s\"']+"),
 }
-PLACEHOLDERS = {b"example", b"placeholder", b"changeme", b"your-password", b"your-api-key"}
+PLACEHOLDERS = {b"example", b"placeholder", b"changeme", b"your-password", b"your-api-key", b"must_not_export"}
 
 
 def content_issues(path, content):
@@ -43,14 +43,27 @@ PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in ((167772160, 8
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--all", action="store_true", help="check every tracked file in the index")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--all", action="store_true", help="check every tracked file in the index")
+    source.add_argument("--working-tree", action="store_true",
+                        help="check current tracked and non-ignored new files")
     args = parser.parse_args()
-    command = ["git", "ls-files", "-z"] if args.all else ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]
+    if args.working_tree:
+        command = ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]
+    elif args.all:
+        command = ["git", "ls-files", "-z"]
+    else:
+        command = ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]
     paths = subprocess.check_output(command).split(b"\0")
     failed = False
     for raw_path in filter(None, paths):
         path = raw_path.decode("utf-8")
-        content = subprocess.check_output(["git", "show", ":" + path])
+        if args.working_tree:
+            if not Path(path).is_file():
+                continue
+            content = Path(path).read_bytes()
+        else:
+            content = subprocess.check_output(["git", "show", ":" + path])
         for category, line in content_issues(path, content):
             print(f"{path}:{line}: {category}")
             failed = True

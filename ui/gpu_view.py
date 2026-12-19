@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame, QScrollArea, QProgressBar, QComboBox, QStackedWidget, QSizePolicy
 )
+from ui.styles import SCROLL_AREA_STYLE
 from PyQt5.QtCore import Qt, pyqtSignal, QRectF, QTimer
 from ui.typography import pixel_font
 from PyQt5.QtGui import QColor, QPainter, QBrush, QPen, QFont
@@ -628,6 +629,10 @@ class GPUServerView(QWidget):
         super().__init__(parent)
         self.monitor = monitor
         self.scale = max(0.5, float(scale))
+        self._history_scroll_timer = QTimer(self)
+        self._history_scroll_timer.setSingleShot(True)
+        self._history_scroll_timer.setInterval(60)
+        self._history_scroll_timer.timeout.connect(self._scroll_history_to_latest)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(2, 1, 2, 2)
@@ -723,21 +728,7 @@ class GPUServerView(QWidget):
         self.scroll_live.setMinimumHeight(0)
         self.scroll_live.setMaximumHeight(16777215)
         self.scroll_live.viewport().setAutoFillBackground(False)
-        self.scroll_live.setStyleSheet("""
-            QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {
-                border: none;
-                background: transparent;
-            }
-            QScrollBar:vertical {
-                background: rgba(255, 255, 255, 0.02);
-                width: 4px;
-                border-radius: 2px;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255, 255, 255, 0.15);
-                border-radius: 2px;
-            }
-        """)
+        self.scroll_live.setStyleSheet(SCROLL_AREA_STYLE)
 
         self.live_container = QWidget()
         self.live_container.setStyleSheet("background: transparent;")
@@ -894,31 +885,7 @@ class GPUServerView(QWidget):
         self.scroll_hist.setWidgetResizable(True)
         self.scroll_hist.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll_hist.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.scroll_hist.setStyleSheet("""
-            QScrollArea { border: none; background: transparent; }
-            QScrollBar:vertical {
-                background: rgba(255, 255, 255, 0.02);
-                width: 4px;
-                border-radius: 2px;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255, 255, 255, 0.15);
-                border-radius: 2px;
-            }
-            QScrollBar:horizontal {
-                background: rgba(255, 255, 255, 0.02);
-                height: 5px;
-                border-radius: 2px;
-            }
-            QScrollBar::handle:horizontal {
-                background: rgba(255, 255, 255, 0.2);
-                border-radius: 2px;
-                min-width: 25px;
-            }
-            QScrollBar::handle:horizontal:hover {
-                background: rgba(2, 132, 199, 0.6);
-            }
-        """)
+        self.scroll_hist.setStyleSheet(SCROLL_AREA_STYLE)
         self.gantt_canvas = GanttTimelineCanvas(self.hist_container, scale=self.scale)
         self.scroll_hist.setWidget(self.gantt_canvas)
         self.scroll_hist.setMinimumHeight(0)
@@ -934,6 +901,10 @@ class GPUServerView(QWidget):
 
         self.monitor.realtime_updated.connect(self.update_live_data)
         self.monitor.history_updated.connect(self.update_history_data)
+        self.monitor.persistence_updated.connect(self.update_persistence_status)
+        self._connection_errors = {}
+        self.monitor.connection_updated.connect(self.update_connection_status)
+        self.update_persistence_status(self.monitor.persistence_status)
         self.set_scale(self.scale)
 
     def set_scale(self, scale: float):
@@ -1027,6 +998,13 @@ class GPUServerView(QWidget):
                     }}
                 """)
 
+    def update_connection_status(self, host, message):
+        if message:
+            self._connection_errors[host] = message
+        else:
+            self._connection_errors.pop(host, None)
+        self.btn_refresh.setToolTip("\n".join(self._connection_errors.values()) or "点击刷新服务器实时状态")
+
     def update_host_stats(self, stats: Dict[str, Dict[str, Any]]):
         """Update host stats (CPU, RAM, Disk) for all 6 servers."""
         if not stats:
@@ -1034,6 +1012,7 @@ class GPUServerView(QWidget):
         for sid, card in self.host_cards.items():
             if sid in stats:
                 sdata = stats[sid]
+                card.setToolTip(sdata.get("connection_error", ""))
                 cpu = float(sdata.get("cpu", -1.0))
                 mem_u = float(sdata.get("mem_used", 0.0))
                 mem_t = float(sdata.get("mem_total", 0.0))
@@ -1048,6 +1027,7 @@ class GPUServerView(QWidget):
         self.stack.setCurrentIndex(index)
         tab_fs = max(7, int(round(9.5 * self.scale)))
         if index == 0:
+            self._history_scroll_timer.stop()
             self.btn_tab_live.setStyleSheet(f"""
                 background-color: #0284C7;
                 color: #FFFFFF;
@@ -1088,9 +1068,12 @@ class GPUServerView(QWidget):
             if not self.gantt_canvas.intervals:
                 days = self.combo_days.currentData()
                 self.monitor.fetch_history_async(days=days)
-            QTimer.singleShot(60, lambda: self.scroll_hist.horizontalScrollBar().setValue(
-                self.scroll_hist.horizontalScrollBar().maximum()
-            ))
+            self._history_scroll_timer.start()
+
+    def _scroll_history_to_latest(self):
+        if self.stack.currentIndex() == 1:
+            bar = self.scroll_hist.horizontalScrollBar()
+            bar.setValue(bar.maximum())
 
     def _on_refresh_clicked(self):
         self.refresh_requested.emit()
@@ -1103,6 +1086,20 @@ class GPUServerView(QWidget):
     def _on_hist_refresh_clicked(self):
         days = self.combo_days.currentData()
         self.monitor.fetch_history_async(days=days)
+
+    def update_persistence_status(self, status):
+        pending = status.get("pending", 0)
+        dropped = status.get("dropped", 0)
+        warning = status.get("failed") or pending or dropped
+        self.btn_tab_hist.setText("⚠ 历史占用" if warning else "📅 历史占用")
+        if warning:
+            text = f"历史保存异常，待补写 {pending} 条。恢复后自动重试。"
+            if dropped:
+                text += f" 缓冲已满，{dropped} 条较早采样未能保存。"
+            text += " 退出程序会丢失尚未补写的数据。"
+        else:
+            text = "查看服务器历史占用"
+        self.btn_tab_hist.setToolTip(text)
 
     def update_live_data(self, data: Dict[str, Any]):
         """Render live GPU cards in single vertical column."""
@@ -1131,6 +1128,5 @@ class GPUServerView(QWidget):
             self.gantt_labels.set_tasks(self.gantt_canvas.tasks)
         if hasattr(self, "scroll_hist") and hasattr(self, "gantt_canvas"):
             self.scroll_hist.setMinimumHeight(0)
-        QTimer.singleShot(60, lambda: self.scroll_hist.horizontalScrollBar().setValue(
-            self.scroll_hist.horizontalScrollBar().maximum()
-        ))
+        if self.stack.currentIndex() == 1:
+            self._history_scroll_timer.start()

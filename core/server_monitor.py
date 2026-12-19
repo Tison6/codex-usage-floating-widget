@@ -1,15 +1,17 @@
 """
 Server CPU, Memory & Disk Utilization Monitor via SSH.
 Supports:
-1. Windows servers ('quad', 'e5', '8375c') via typeperf streaming & wmic.
+1. Windows servers via resident CPU sampling & WMIC.
 2. Linux GPU servers ('7号', '8号', '4号') via lightweight /proc and disk sampling.
 Runs fully asynchronously in background threads with zero UI blocking.
 """
 
 import io
 import csv
+import base64
 import time
 import socket
+import math
 from typing import Dict, Any, List, Optional
 import paramiko
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
@@ -17,9 +19,48 @@ from PyQt5.QtCore import QObject, QThread, pyqtSignal
 import os
 import json
 
+from core.credential_store import read_server_password
+from core.ssh_identity import configure_host_identity, connection_error_message, HostIdentityError
+
 DEFAULT_CPU_SERVERS = []
 
 DEFAULT_GPU_SERVERS = []
+
+
+def _busy_time_sampling_command(interval: int) -> str:
+    """Build a resident PowerShell sampler using per-logical-CPU busy-time deltas."""
+    script = rf"""
+$ErrorActionPreference = 'Stop'
+$logical = (Get-CimInstance Win32_Processor | Measure-Object NumberOfLogicalProcessors -Sum).Sum
+function Get-CpuSample {{
+    $items = @(Get-CimInstance Win32_PerfRawData_Counters_ProcessorInformation |
+        Where-Object {{ $_.Name -Match '^\d+,\d+$' }})
+    $sample = @{{}}
+    foreach ($item in $items) {{ $sample[$item.Name] = $item }}
+    return ,$sample
+}}
+$previous = Get-CpuSample
+while ($true) {{
+    Start-Sleep -Seconds {max(1, interval)}
+    $current = Get-CpuSample
+    if ($previous.Count -ne $logical -or $current.Count -ne $logical) {{ throw 'incomplete logical CPU coverage' }}
+    $busy = [decimal]0
+    $duration = [decimal]0
+    foreach ($name in $current.Keys) {{
+        if (!$previous.ContainsKey($name)) {{ throw 'logical CPU identity changed' }}
+        $elapsed = [decimal]$current[$name].Timestamp_Sys100NS - [decimal]$previous[$name].Timestamp_Sys100NS
+        $idle = [decimal]$current[$name].PercentProcessorTime - [decimal]$previous[$name].PercentProcessorTime
+        if ($elapsed -le 0 -or $idle -lt 0 -or $idle -gt $elapsed * 1.02) {{ throw 'invalid logical CPU delta' }}
+        $duration += $elapsed
+        $busy += [Math]::Max([decimal]0, $elapsed - $idle)
+    }}
+    $cpu = [Math]::Round(100 * $busy / $duration, 6)
+    [Console]::WriteLine([String]::Format([Globalization.CultureInfo]::InvariantCulture, '"{{0}}","{{1:F6}}","{{2}}"', [DateTime]::Now.ToString('o'), $cpu, $PID))
+    $previous = $current
+}}
+"""
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    return f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}"
 
 
 def get_hex_for_cpu(val: float) -> str:
@@ -35,7 +76,7 @@ def get_hex_for_cpu(val: float) -> str:
 
 
 class SingleWindowsServerWorker(QThread):
-    """Background worker monitoring a Windows server's CPU via typeperf and RAM/Disk via wmic."""
+    """Background worker streaming Windows CPU samples and periodically querying RAM/Disk."""
     cpu_updated = pyqtSignal(str, float)
     stats_updated = pyqtSignal(str, dict)
     status_updated = pyqtSignal(str, str)
@@ -50,8 +91,8 @@ class SingleWindowsServerWorker(QThread):
         self.host = self.raw_host
         self.port = int(server_cfg.get("port", 22))
         self.user = server_cfg.get("user", "")
-        self.password = server_cfg.get("password", "")
         self._running = True
+        self._sampling_pid: Optional[int] = None
         self.client: Optional[paramiko.SSHClient] = None
         self._last_stats: Dict[str, Any] = {
             "id": self.server_id,
@@ -177,8 +218,13 @@ class SingleWindowsServerWorker(QThread):
         while self._running:
             try:
                 self.status_updated.emit(self.server_id, "connecting")
+                reference = self.server_cfg.get("password_credential", "")
+                password = (read_server_password(reference) if reference
+                            else self.server_cfg.get("password", ""))
+                if reference and not password:
+                    raise OSError("服务器凭据不可用")
                 self.client = paramiko.SSHClient()
-                self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                configure_host_identity(self.client)
 
                 connected = False
                 hosts_to_try = [self.host]
@@ -192,13 +238,15 @@ class SingleWindowsServerWorker(QThread):
                             hostname=target_host,
                             port=self.port,
                             username=self.user,
-                            password=self.password,
+                            password=password,
                             timeout=5,
                             banner_timeout=5,
                             auth_timeout=5
                         )
                         connected = True
                         break
+                    except (HostIdentityError, paramiko.BadHostKeyException):
+                        raise
                     except Exception as ce:
                         last_conn_err = ce
 
@@ -211,19 +259,31 @@ class SingleWindowsServerWorker(QThread):
 
                 self.status_updated.emit(self.server_id, "connected")
                 self._last_stats["status"] = "connected"
+                self._last_stats["connection_error"] = ""
 
                 # Initial WMIC query
                 self._query_wmic_stats()
 
-                # Stream CPU usage with typeperf
-                cmd = f'typeperf "\\Processor(_Total)\\% Processor Time" -si {self.interval}'
-                stdin, stdout, stderr = self.client.exec_command(cmd, bufsize=1)
+                # Collector nodes 90-92 use these configured IDs in the desktop app.
+                # Keep numeric collector IDs supported for direct monitor configs.
+                if str(self.server_id) in {"90", "91", "92", "quad", "e5", "8375c"}:
+                    cmd = _busy_time_sampling_command(self.interval)
+                else:
+                    counter = r"\Processor(_Total)\% Processor Time"
+                    cmd = f'typeperf "{counter}" -si {self.interval}'
+                stdin, stdout, stderr = self.client.exec_command(
+                    cmd, bufsize=1, timeout=max(15, self.interval * 3))
 
                 cycle_count = 0
+                last_sample = time.monotonic()
                 while self._running:
                     line = stdout.readline()
-                    if not line:
+                    if not self._running:
                         break
+                    if not line:
+                        raise ConnectionError("服务器 CPU 数据流已结束")
+                    if time.monotonic() - last_sample >= max(15, self.interval * 3):
+                        raise TimeoutError("服务器 CPU 数据流未返回有效采样")
 
                     line_str = line.strip()
                     if not line_str or line_str.startswith('"(') or line_str.startswith('"(PDH'):
@@ -233,7 +293,13 @@ class SingleWindowsServerWorker(QThread):
                         reader = csv.reader(io.StringIO(line_str))
                         row = next(reader)
                         if len(row) >= 2:
-                            cpu_val = max(0.0, min(100.0, float(row[1])))
+                            cpu_val = float(row[1])
+                            if not math.isfinite(cpu_val):
+                                continue
+                            if len(row) >= 3 and row[2].isdigit():
+                                self._sampling_pid = int(row[2])
+                            cpu_val = max(0.0, min(100.0, cpu_val))
+                            last_sample = time.monotonic()
                             self.cpu_updated.emit(self.server_id, cpu_val)
                             self._last_stats["cpu"] = cpu_val
                             self.stats_updated.emit(self.server_id, dict(self._last_stats))
@@ -245,9 +311,10 @@ class SingleWindowsServerWorker(QThread):
                     if cycle_count % 10 == 0:
                         self._query_wmic_stats()
 
-            except Exception:
+            except Exception as e:
                 self.status_updated.emit(self.server_id, "error")
                 self._last_stats["status"] = "error"
+                self._last_stats["connection_error"] = connection_error_message(e)
                 self._last_stats["cpu"] = -1.0
                 self.cpu_updated.emit(self.server_id, -1.0)
                 self.stats_updated.emit(self.server_id, dict(self._last_stats))
@@ -401,45 +468,46 @@ except Exception as e:
                 self.status_updated.emit(self.server_id, "connecting")
                 k = paramiko.RSAKey.from_private_key_file(self.key_path)
                 self.client = paramiko.SSHClient()
-                self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                configure_host_identity(self.client)
                 self.client.connect(
                     hostname=self.ip,
                     port=self.port,
                     username=self.user,
                     pkey=k,
-                    timeout=4
+                    timeout=4,
+                    banner_timeout=4,
+                    auth_timeout=4,
                 )
 
                 transport = self.client.get_transport()
                 if transport:
                     transport.set_keepalive(15)
 
-                self.status_updated.emit(self.server_id, "connected")
-                self._last_stats["status"] = "connected"
-
                 while self._running:
                     stdin, stdout, stderr = self.client.exec_command(py_cmd, timeout=5)
                     out = stdout.read().decode().strip()
-                    if out:
-                        try:
-                            d = json.loads(out)
-                            if "cpu" in d:
-                                cpu_val = float(d["cpu"])
-                                self._last_stats.update({
-                                    "cpu": cpu_val,
-                                    "mem_used": float(d.get("mem_used", 0)),
-                                    "mem_total": float(d.get("mem_total", 0)),
-                                    "mem_pct": float(d.get("mem_pct", 0)),
-                                    "disk_free": float(d.get("disk_free", 0)),
-                                    "disk_total": float(d.get("disk_total", 0)),
-                                    "disk_str": d.get("disk_str", ""),
-                                    "disk_tooltip": d.get("disk_tooltip", ""),
-                                    "status": "connected"
-                                })
-                                self.cpu_updated.emit(self.server_id, cpu_val)
-                                self.stats_updated.emit(self.server_id, dict(self._last_stats))
-                        except Exception:
-                            pass
+                    d = json.loads(out)
+                    if not isinstance(d, dict) or "error" in d:
+                        raise ValueError("Invalid server metrics response")
+                    # Validate the whole sample before publishing any of it.
+                    stats = {field: float(d[field]) for field in (
+                        "cpu", "mem_used", "mem_total", "mem_pct",
+                        "disk_free", "disk_total",
+                    )}
+                    if not all(math.isfinite(value) and value >= 0 for value in stats.values()):
+                        raise ValueError("Invalid server metrics values")
+                    if stats["cpu"] > 100 or stats["mem_pct"] > 100:
+                        raise ValueError("Invalid server metrics percentage")
+                    stats.update(
+                        disk_str=d.get("disk_str", ""),
+                        disk_tooltip=d.get("disk_tooltip", ""),
+                        status="connected",
+                        connection_error="",
+                    )
+                    self._last_stats.update(stats)
+                    self.status_updated.emit(self.server_id, "connected")
+                    self.cpu_updated.emit(self.server_id, stats["cpu"])
+                    self.stats_updated.emit(self.server_id, dict(self._last_stats))
 
                     # Sleep between queries
                     for _ in range(self.interval * 4):
@@ -450,6 +518,7 @@ except Exception as e:
             except Exception as e:
                 self.status_updated.emit(self.server_id, "error")
                 self._last_stats["status"] = "error"
+                self._last_stats["connection_error"] = connection_error_message(e)
                 self._last_stats["cpu"] = -1.0
                 self.cpu_updated.emit(self.server_id, -1.0)
                 self.stats_updated.emit(self.server_id, dict(self._last_stats))
@@ -471,7 +540,7 @@ except Exception as e:
 class MultiServerMonitor(QObject):
     """
     Coordinates streaming and periodic monitors for:
-    1. 3 CPU servers (quad, e5, 8375c)
+    1. Windows CPU servers (including collector nodes 90-92)
     2. 3 GPU servers (7号, 8号, 4号)
     Emits both real-time CPU summary (for Mini mode) and complete host stats (for Expanded mode).
     """
@@ -537,7 +606,7 @@ class MultiServerMonitor(QObject):
             self.workers[sid] = worker
             worker.start()
 
-    def stop(self):
+    def stop(self, timeout=5.0):
         workers = list(self.workers.items())
         for _, worker in workers:
             if hasattr(worker, "stop"):
@@ -545,7 +614,7 @@ class MultiServerMonitor(QObject):
 
         # Give all workers one shared shutdown budget. Waiting 5 seconds for
         # each worker serially can make application exit appear hung.
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + timeout
         remaining: Dict[str, QThread] = {}
         for sid, worker in workers:
             try:

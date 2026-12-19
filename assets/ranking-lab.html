@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>分组排名研究台 · 离线实验</title>
+<style>
+:root{color-scheme:light;--bg:#f3f6fa;--panel:#fff;--text:#172b45;--muted:#52677f;--line:#d7e0eb;--blue:#075ca6;--green:#087548;--yellow:#8b5a00;--red:#be2739;--soft:#edf4fb}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.65 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1680px;margin:auto;padding:28px 24px 64px}h1{font-size:26px;line-height:1.3;margin:0 0 8px}h2{font-size:18px;margin:0 0 12px}h3{font-size:15px;margin:12px 0 6px}p{margin:7px 0}.eyebrow{font-size:12px;font-weight:700;color:var(--blue);letter-spacing:2px}.muted,small{color:var(--muted)}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-top:18px}.toolbar,.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:end}.toolbar{justify-content:space-between}.controls label{display:flex;flex-direction:column;gap:4px}.controls .check{flex-direction:row;align-items:center}button,select,input{font:inherit;color:var(--text);border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:6px 9px}button{cursor:pointer;min-height:36px}button:hover{background:var(--soft);border-color:var(--blue)}button.primary{background:var(--blue);color:white}input[type=number]{width:98px;font-variant-numeric:tabular-nums}input[type=checkbox]{accent-color:var(--blue)}select{max-width:100%;min-height:36px}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #3287d5;outline-offset:2px}.scroll{overflow:auto;max-width:100%}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line)}th{background:var(--soft);font-size:12px}th:first-child,td:first-child{text-align:left}td.name,th.name{text-align:left}.rank-table thead th{position:sticky;top:0}.rank-table td{vertical-align:top}.rank-table .detail-cell{text-align:left;white-space:normal;padding:0}.group-detail{padding:16px;background:var(--bg)}.group-detail input{width:90px}.good{color:var(--green);font-weight:650}.warn{color:var(--yellow);font-weight:650}.bad{color:var(--red);font-weight:650}.badge{display:inline-block;background:var(--soft);border:1px solid var(--line);border-radius:5px;padding:1px 7px;font-size:12px}.score{font-size:18px;font-weight:750}.note{border-left:3px solid var(--blue);padding:4px 12px;margin-top:12px}.error{color:var(--red);white-space:pre-wrap}#status{min-height:24px;margin-top:8px}#data-meta{overflow-wrap:anywhere}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.formula{font-family:ui-monospace,Consolas,monospace;overflow-wrap:anywhere}summary{cursor:pointer;font-weight:650}details.card>summary{font-size:18px}.detail-top{display:flex;gap:12px;flex-wrap:wrap}.reason{max-width:270px;white-space:normal;text-align:left}.footnote{font-size:12px;color:var(--muted)}.header-actions{display:flex;gap:8px;flex-wrap:wrap}#empty{padding:26px;text-align:center}.screen-reader{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0}.edit-grid th{white-space:normal;min-width:100px}.experiment-warning{font-weight:600;color:var(--yellow)}@media(max-width:850px){main{padding:18px 12px 40px}.grid{grid-template-columns:1fr}.card{padding:12px}h1{font-size:23px}}@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111b28;--panel:#192637;--text:#e5edf8;--muted:#b0bfd3;--line:#35475e;--blue:#71b5f2;--green:#74deb2;--yellow:#edc170;--red:#ff929f;--soft:#23374d}button.primary{color:#102033}}@media print{body{background:white}.controls,button,input,.header-actions{display:none}.card{break-inside:avoid}.scroll{overflow:visible}}
+.metric-value{color:var(--score-light);font-weight:650}@media(prefers-color-scheme:dark){.metric-value{color:var(--score-dark)}}
+</style>
+</head>
+<body>
+<main>
+<header class="toolbar">
+<div><div class="eyebrow">AIHUB · LOCAL RESEARCH</div><h1>分组排名研究台</h1><p class="muted">比较四个时间窗下的成本、稳定性与速度。所有计算均在本机完成，实验参数不写回悬浮窗。</p></div>
+<div class="header-actions"><button id="freeze">冻结当前结果作比较</button><button id="clear-freeze" disabled>清除比较</button><button id="reload">重载本地页面最新数据</button></div>
+</header>
+<section class="card" aria-labelledby="source-title">
+<h2 id="source-title">数据与场景</h2>
+<div class="controls">
+<label>模型 / 数据源<select id="source"></select></label>
+<label>场景预设<select id="preset"><option value="balanced">综合</option><option value="long">长程任务</option><option value="fast">快速响应</option><option value="cheap">省钱</option><option value="custom">自定义</option></select></label>
+<label>成本基准<select id="cost-basis"><option value="cost">真实倍率（无币种）</option><option value="price">输入价格（上游币种/M）</option></select></label>
+<label>表格指标展示<select id="display"><option value="raw">原值（有效窗加权均值）</option><option value="score">标准分（0–100）</option><option value="contribution">加权贡献（分）</option></select></label>
+<button id="reset">恢复综合默认参数</button>
+</div>
+<p id="data-meta" class="muted"></p><p id="experiment-meta" class="experiment-warning"></p>
+<p class="footnote">悬浮窗成功刷新行情后会自动更新本地导出，浏览器点击“重载”即可读取更新。重载只重新打开这个本地 HTML 文件，页面无网络请求；云端暂不可用时仍可使用已保存的数据。</p>
+</section>
+<details class="card" open>
+<summary>评分参数 · 调整后实时重排</summary>
+<p class="muted">权重自动归一。成功率与缓存率用百分数，首字响应用秒；空白硬限表示不限制。高值更好：成功率、TPS、缓存率。低值更好：成本、首字响应、标称倍率。</p>
+<div class="scroll"><table id="metric-config"><caption class="screen-reader">各指标评分权重、硬限与饱和区间</caption><thead><tr><th>指标 / 单位</th><th>权重</th><th>硬下限 ≥</th><th>硬上限 ≤</th><th>0 分边界</th><th>满分边界</th></tr></thead><tbody></tbody></table></div>
+<div class="grid">
+<div><h3>时间窗权重</h3><div id="window-config" class="controls"></div><p class="footnote">缺整个时间窗：仅在已知完整窗间归一，并降低覆盖率。窗内缺关键指标：标为待补数据，不补零。1h、6h、24h、7d 相互重叠，样本数逐窗列示，禁止相加。</p></div>
+<div><h3>入选门槛</h3><div class="controls"><label>每个有权时间窗的成功率下限（%）<input id="success-floor" type="number" min="0" max="100" step="0.1"></label></div><p class="footnote">默认 80%。等于门槛可通过；设为 0 关闭额外门槛。数据源标记不可用或已剔除的分组始终不入选。待补数据不进入正式名次。</p></div>
+</div>
+<h3>上报量修正成本</h3>
+<div class="controls"><label>修正目标<select id="ratio-target"><option value="none">不修正</option><option value="cost">真实倍率</option><option value="price">输入价格（上游币种/M）</option></select></label><label>修正强度 α（0–1）<input id="ratio-alpha" type="number" min="0" max="1" step="0.05"></label></div>
+<p class="footnote formula">修正后 = 原值 × [1 + α × (上报量 / 本地参考量 − 1)]。α = 0 不修正；α &gt; 0 且用于当前成本基准时，缺上报比则待补。每组每窗可在详情编辑比值；不从缓存率推算价格。</p>
+<h3>近期恶化扣分</h3>
+<div class="controls"><label class="check"><input id="trend-enabled" type="checkbox">启用成功率恶化扣分</label><label>参考时间窗<select id="trend-reference"><option value="6h">6h</option><option value="24h">24h</option><option value="7d">7d</option></select></label><label>每下降 1 个百分点扣分<input id="trend-strength" type="number" min="0" max="10" step="0.1"></label><label>最多扣分<input id="trend-cap" type="number" min="0" max="100" step="1"></label></div>
+<p class="footnote formula">扣分 = min(上限, 强度 × max(0, 参考窗成功率 − 1h 成功率))；最终分 = clamp(四窗加权分 − 扣分, 0, 100)。启用且缺任一对照值时待补数据；旧单窗口历史无法计算此项。</p>
+<div class="controls"><button id="export-settings">导出实验设置 JSON</button><label>导入实验设置 JSON<input id="import-settings" type="file" accept=".json,application/json"></label><button id="clear-edits">清除全部原值实验编辑</button></div>
+<p class="footnote">设置文件包含权重、门槛、修正规则和逐组逐窗实验值；不包含登录信息。参数尽量保存在此浏览器的本地存储，受浏览器本地文件策略限制时请导出保存。</p>
+</details>
+<div id="status" role="status" aria-live="polite"></div>
+<section class="card" aria-labelledby="rank-title"><div class="toolbar"><h2 id="rank-title">研究排名</h2><span id="rank-summary" class="muted"></span></div>
+<p id="comparison-meta" class="footnote"></p>
+<p class="footnote">固定 0–100 分，独立于当前候选池。数值按标准分连续从红色（0）过渡到黄色（50）、绿色（100），缺失为灰色；60 分和 80 分可作为读分参考，不是入选门槛，入选条件另以文字标注。缺窗分组仅作部分覆盖参考，不与完整数据等同。点击分组查看每窗原值、贡献、成本修正及编辑项。</p>
+<div class="scroll"><table class="rank-table" id="ranking"><caption class="screen-reader">分组排名及时间窗得分；可展开每组详情</caption><thead></thead><tbody></tbody></table></div><p id="empty" hidden>当前数据源没有可读的分组数据，请在悬浮窗成功获取指标后重新导出。</p>
+</section>
+<details class="card"><summary>计算口径与历史拟合限制</summary>
+<p>标准分 = clamp((原值 − 0 分边界) / (满分边界 − 0 分边界), 0, 1) × 100。较小更好的指标将满分边界设得更小。每窗分 = Σ(标准分 × 指标权重) / Σ指标权重；跨窗分使用所选时间权重归一。所有有权指标及设置了硬限的指标均须有数值。硬限在修正后的成本上判断，等于硬限通过。</p>
+<p>四窗覆盖率 = 有完整评分的时间窗权重 / 所有时间窗权重；不是调用成功率、样本比例或统计置信度。分数不按样本数再加权，样本未知不会伪造为零。页面显示实际获取时间与数据年龄；研究读取的 stale 标记不代表上次云端请求失败。可用状态未知会单独提示。</p>
+<p>成本“真实倍率”无币种；输入价格单位为上游币种 / 百万输入 token，币种尚未证实。首字响应沿用官网用户首字均值（上游 trimmed average TTFT，即截尾平均首字时间），不是请求总耗时。TPS 指每秒输出 token 数，缓存率和成功率口径沿用导出来源。标称倍率与缓存率默认权重为 0，避免把已反映在真实价格中的因素重复计费。</p>
+<p>旧 16 份截图是各自独立的近时刻静态观察，仅显示一个“历史单窗”，不能当成 1h、6h、24h、7d。原快照的 latency 从毫秒换为秒、multiple 只映射为标称倍率；未记录的真实倍率、上报比、样本数保留未知。只展示每张截图已保存的行，不补齐未上榜分组。切换历史源会自动选择有记录的价格基准。</p>
+<p>原站排序拟合的近时刻样本成对一致率为 92.9%（118 / 127），训练样本为 319 / 342，不同族验证为 96 / 127。相关样本、截断榜单和多种可替代解释使原公式不可识别；这些数字不能证明还原成功，也不能视为未来准确率。因此本页使用公开可解释的固定分，不默认加入火焰评分或 IQ 乘法。</p>
+<p>本页只提供排序研究，不执行检测、扣费、切组或云端写入。冻结比较保存点击时的源数据、参数和结果于当前页面内存，Δ 分只比较同一来源的同一分组，跨模型或跨截图不强行匹配；重载页面后冻结比较会清除。</p>
+</details>
+<noscript><p class="error">请启用 JavaScript 以运行本地计算。本页不需要网络。</p></noscript>
+</main>
+<script type="application/json" id="ranking-data">__RANKING_DATA__</script>
+<script>__RANKING_SCRIPT__</script>
+</body>
+</html>

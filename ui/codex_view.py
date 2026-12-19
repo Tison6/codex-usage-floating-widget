@@ -223,6 +223,9 @@ class CodexQuotaView(QWidget):
         sub_fs = max(6, int(round(10 * self.scale)))
 
         if not data.get("success"):
+            if self.provider == "Claude":
+                self.hide()
+                return
             err_msg = str(data.get("error", "获取失败"))
             self.weekly_container.show()
             self.sparkline.hide()
@@ -241,6 +244,12 @@ class CodexQuotaView(QWidget):
             self.five_hour_container.hide()
             return
 
+        if self.provider == "Claude" and not any(
+            data.get(key) for key in ("five_hour_window", "weekly_window", "primary_window")
+        ):
+            self.hide()
+            return
+        self.show()
         self.card.setToolTip(str(data.get("error", "")) if data.get("stale") else "")
         self.exhaust_lbl.setToolTip("")
         self.reset_lbl.show()

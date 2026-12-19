@@ -10,9 +10,11 @@ import datetime
 import json
 import time
 import threading
+from contextlib import closing
 from typing import Dict, Any, List, Optional, Set
 from concurrent.futures import ThreadPoolExecutor
 import paramiko
+from core.ssh_identity import configure_host_identity, connection_error_message
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 
 DB_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "gpu_history.db")
@@ -221,7 +223,7 @@ class GPULiveWorker(QThread):
             return {"success": False, "error": f"Database file not found: {self.db_path}"}
 
         try:
-            with sqlite3.connect(self.db_path, timeout=3) as conn:
+            with closing(sqlite3.connect(self.db_path, timeout=3)) as conn:
                 rows = conn.execute(
                     """
                     SELECT ip, gpu_index, gpu_name, memory_used, memory_total,
@@ -277,15 +279,22 @@ class GPUHistoryWorker(QThread):
         try:
             thresh = (datetime.datetime.now() - datetime.timedelta(days=self.days)).strftime("%Y-%m-%d %H:%M:%S")
             intervals: List[Dict[str, Any]] = []
-            with sqlite3.connect(self.db_path, timeout=5) as conn:
+            with closing(sqlite3.connect(self.db_path, timeout=5)) as conn:
+                history_query = (
+                    "SELECT timestamp,timestamp AS last_timestamp,ip,gpu_index,gpu_name,top_user,0 AS summarized "
+                    "FROM gpu_history WHERE timestamp>?"
+                )
+                query_parameters = [thresh]
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_history_hourly'").fetchone():
+                    history_query += (
+                        " UNION ALL SELECT first_timestamp,last_timestamp,ip,gpu_index,gpu_name,top_user,1 "
+                        "FROM gpu_history_hourly WHERE last_timestamp>?"
+                    )
+                    query_parameters.append(thresh)
                 cursor = conn.execute(
-                    """
-                    SELECT timestamp, ip, gpu_index, gpu_name, top_user
-                    FROM gpu_history
-                    WHERE timestamp > ?
-                    ORDER BY ip DESC, CAST(gpu_index AS INTEGER) ASC, timestamp ASC
-                    """,
-                    (thresh,),
+                    "SELECT * FROM (" + history_query + ") "
+                    "ORDER BY ip DESC, CAST(gpu_index AS INTEGER) ASC, timestamp ASC",
+                    query_parameters,
                 )
 
                 current_key = None
@@ -295,6 +304,7 @@ class GPUHistoryWorker(QThread):
                 start_dt = None
                 last_dt = None
                 current_user = None
+                current_summarized = False
 
                 def flush_interval():
                     if start_dt is None or last_dt is None:
@@ -315,17 +325,20 @@ class GPUHistoryWorker(QThread):
                         "start_dt": start_dt,
                         "finish_dt": finish_dt,
                         "duration_min": max(1, duration_min),
+                        "summarized": current_summarized,
                     })
 
                 for row in cursor:
                     if self.isInterruptionRequested():
                         return []
-                    timestamp, ip, gpu_idx, raw_model, row_user = row
+                    timestamp, last_timestamp, ip, gpu_idx, raw_model, row_user, summarized = row
                     sid = get_server_id(ip)
                     if sid not in ("8", "7"):
                         continue
                     try:
                         timestamp_dt = datetime.datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S")
+                        end_dt = datetime.datetime.strptime(last_timestamp, "%Y-%m-%d %H:%M:%S")
+                        timestamp_dt = max(timestamp_dt, datetime.datetime.strptime(thresh, "%Y-%m-%d %H:%M:%S"))
                     except (TypeError, ValueError):
                         continue
 
@@ -337,16 +350,20 @@ class GPUHistoryWorker(QThread):
                         current_sid = sid
                         current_gpu_idx = str(gpu_idx)
                         start_dt = timestamp_dt
-                        last_dt = timestamp_dt
+                        last_dt = end_dt
                         current_user = row_user
+                        current_summarized = bool(summarized)
                         continue
 
                     gap_seconds = (timestamp_dt - last_dt).total_seconds()
                     if gap_seconds > 130 or row_user != current_user:
                         flush_interval()
                         start_dt = timestamp_dt
+                        last_dt = timestamp_dt
                         current_user = row_user
-                    last_dt = timestamp_dt
+                        current_summarized = False
+                    current_summarized = current_summarized or bool(summarized)
+                    last_dt = max(last_dt, end_dt)
 
                 flush_interval()
 
@@ -365,6 +382,8 @@ class GPUCollectorWorker(QThread):
     Ensures the floating widget has 100% live GPU metrics without relying on external scripts.
     """
     collected = pyqtSignal(dict)
+    persistence_updated = pyqtSignal(dict)
+    connection_updated = pyqtSignal(str, str)
 
     def __init__(self, db_path: str = DB_FILE, interval: int = 4, servers: Optional[List[Dict[str, Any]]] = None):
         super().__init__()
@@ -373,6 +392,11 @@ class GPUCollectorWorker(QThread):
         self.servers = list(DEFAULT_COLLECTOR_SERVERS) if servers is None else servers
         self._running = True
         self._last_history_time = 0.0
+        self._last_queued_time = None
+        self._pending_history = []
+        self._dropped_history = 0
+        self._db_ready = False
+        self.persistence_status = {}
         self._client_lock = threading.Lock()
         self._active_clients: Set[paramiko.SSHClient] = set()
         self._server_clients = {}
@@ -413,7 +437,7 @@ class GPUCollectorWorker(QThread):
                         self._server_clients.pop(server_key, None)
                 key = paramiko.RSAKey.from_private_key_file(key_path)
                 client = paramiko.SSHClient()
-                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                configure_host_identity(client)
                 with self._client_lock:
                     if not self._running:
                         client.close()
@@ -425,6 +449,8 @@ class GPUCollectorWorker(QThread):
                     timeout=2.5, banner_timeout=2.5, auth_timeout=2.5,
                 )
                 client.get_transport().set_keepalive(30)
+
+            self.connection_updated.emit(str(ip), "")
 
             # 1. Query GPU basic metrics
             smi_cmd = "nvidia-smi --query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,power.draw,power.limit --format=csv,noheader,nounits"
@@ -501,7 +527,8 @@ class GPUCollectorWorker(QThread):
                             })
                         except Exception:
                             pass
-        except Exception:
+        except Exception as error:
+            self.connection_updated.emit(str(ip), connection_error_message(error))
             if client is not None:
                 with self._client_lock:
                     self._active_clients.discard(client)
@@ -531,8 +558,9 @@ class GPUCollectorWorker(QThread):
                             break
                         all_data.extend(self._fetch_server(server))
 
-                if all_data and self._running:
+                if self._running and (all_data or self._pending_history):
                     self._write_points(all_data)
+                if all_data and self._running:
                     self.collected.emit(GPULiveWorker.build_from_points(all_data, self.db_path))
 
                 elapsed = time.time() - start_ts
@@ -545,75 +573,84 @@ class GPUCollectorWorker(QThread):
             executor.shutdown(wait=True)
             self.stop()
 
-    def _write_points(self, all_data: List[Dict[str, Any]]):
-        """Persist one collection round without retaining any history rows in memory."""
-        try:
-            with sqlite3.connect(self.db_path, timeout=5) as conn:
-                latest_tuples = [
-                    (
-                        item["ip"],
-                        item["gpu_index"],
-                        item["gpu_name"],
-                        item["memory_used"],
-                        item["memory_total"],
-                        item["utilization"],
-                        item["power_draw"],
-                        item["power_limit"],
-                        item["top_user"],
-                        item["update_time"],
-                    )
-                    for item in all_data
-                ]
-                conn.executemany(
-                    """
-                    INSERT INTO gpu_status_latest(
-                        ip, gpu_index, gpu_name, memory_used, memory_total,
-                        utilization, power_draw, power_limit, top_user, update_time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(ip, gpu_index) DO UPDATE SET
-                        gpu_name = excluded.gpu_name,
-                        memory_used = excluded.memory_used,
-                        memory_total = excluded.memory_total,
-                        utilization = excluded.utilization,
-                        power_draw = excluded.power_draw,
-                        power_limit = excluded.power_limit,
-                        top_user = excluded.top_user,
-                        update_time = excluded.update_time
-                    """,
-                    latest_tuples,
-                )
+    def _publish_persistence(self, failed=False):
+        status = {
+            "failed": failed,
+            "pending": len(self._pending_history),
+            "dropped": self._dropped_history,
+        }
+        if status != self.persistence_status:
+            self.persistence_status = status
+            self.persistence_updated.emit(status)
 
-                now_ts = time.time()
-                if now_ts - self._last_history_time >= 60:
-                    hist_tuples = [
-                        (
-                            item["update_time"],
-                            item["ip"],
-                            item["gpu_index"],
-                            item["gpu_name"],
-                            item["memory_used"],
-                            item["memory_total"],
-                            item["utilization"],
-                            item["power_draw"],
-                            item["power_limit"],
-                            item["top_user"],
-                        )
+    def _write_points(self, all_data: List[Dict[str, Any]]):
+        """Retry minute samples transactionally, keeping at most 5000 pending rows."""
+        now_ts = time.time()
+        if all_data and (self._last_queued_time is None
+                         or now_ts - self._last_queued_time >= 60):
+            self._pending_history.extend(
+                (item["update_time"], item["ip"], item["gpu_index"],
+                 item["gpu_name"], item["memory_used"], item["memory_total"],
+                 item["utilization"], item["power_draw"], item["power_limit"],
+                 item["top_user"])
+                for item in all_data
+            )
+            self._last_queued_time = now_ts
+            overflow = max(0, len(self._pending_history) - 5000)
+            self._dropped_history += overflow
+            if overflow:
+                del self._pending_history[:overflow]
+        try:
+            if not self._db_ready and not self._init_db():
+                self._publish_persistence(failed=True)
+                return False
+            with closing(sqlite3.connect(self.db_path, timeout=5)) as conn:
+                with conn:
+                    latest_tuples = [
+                        (item["ip"], item["gpu_index"], item["gpu_name"],
+                         item["memory_used"], item["memory_total"],
+                         item["utilization"], item["power_draw"],
+                         item["power_limit"], item["top_user"], item["update_time"])
                         for item in all_data
                     ]
                     conn.executemany(
-                        "INSERT INTO gpu_history VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        hist_tuples,
+                        """
+                        INSERT INTO gpu_status_latest(
+                            ip, gpu_index, gpu_name, memory_used, memory_total,
+                            utilization, power_draw, power_limit, top_user, update_time
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(ip, gpu_index) DO UPDATE SET
+                            gpu_name = excluded.gpu_name,
+                            memory_used = excluded.memory_used,
+                            memory_total = excluded.memory_total,
+                            utilization = excluded.utilization,
+                            power_draw = excluded.power_draw,
+                            power_limit = excluded.power_limit,
+                            top_user = excluded.top_user,
+                            update_time = excluded.update_time
+                        """,
+                        latest_tuples,
                     )
-                    self._last_history_time = now_ts
-        except Exception:
-            pass
+                    conn.executemany(
+                        "INSERT INTO gpu_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        self._pending_history,
+                    )
+            if self._pending_history:
+                self._last_history_time = self._last_queued_time
+                self._pending_history.clear()
+            self._publish_persistence()
+            return True
+        except (sqlite3.Error, OSError):
+            self._db_ready = False
+            self._publish_persistence(failed=True)
+            return False
 
     def _init_db(self):
         try:
             db_dir = os.path.dirname(os.path.abspath(self.db_path))
             if not os.path.isdir(db_dir):
-                return
-            with sqlite3.connect(self.db_path, timeout=5) as conn:
+                raise OSError("History directory unavailable")
+            with closing(sqlite3.connect(self.db_path, timeout=5)) as conn:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute('''CREATE TABLE IF NOT EXISTS gpu_status_latest
@@ -635,14 +672,21 @@ class GPUCollectorWorker(QThread):
                     "CREATE INDEX IF NOT EXISTS idx_gpu_history_device_time "
                     "ON gpu_history(ip, gpu_index, timestamp)"
                 )
-        except Exception:
-            pass
+                conn.commit()
+            self._db_ready = True
+            return True
+        except (sqlite3.Error, OSError):
+            self._db_ready = False
+            self._publish_persistence(failed=True)
+            return False
 
 
 class GPUMonitor(QObject):
     """Coordinates real-time GPU metrics, background collection, and history queries."""
     realtime_updated = pyqtSignal(dict)
     history_updated = pyqtSignal(list)
+    persistence_updated = pyqtSignal(dict)
+    connection_updated = pyqtSignal(str, str)
 
     def __init__(self, db_path: str = DB_FILE, interval: int = 4, servers: Optional[List[Dict[str, Any]]] = None):
         super().__init__()
@@ -653,6 +697,7 @@ class GPUMonitor(QObject):
         self.live_worker: Optional[GPULiveWorker] = None
         self.history_worker: Optional[GPUHistoryWorker] = None
         self.latest_data: Dict[str, Any] = {}
+        self.persistence_status = {}
 
     def start(self):
         """Start real-time monitoring and background collection worker."""
@@ -661,10 +706,16 @@ class GPUMonitor(QObject):
             return
         self.collector_worker = GPUCollectorWorker(self.db_path, interval=4, servers=self.servers)
         self.collector_worker.collected.connect(self._on_collector_data)
+        self.collector_worker.connection_updated.connect(self.connection_updated)
+        self.collector_worker.persistence_updated.connect(self._on_persistence_status)
         self.collector_worker.start()
         self.refresh_live()
 
-    def stop(self):
+    def _on_persistence_status(self, status):
+        self.persistence_status = status
+        self.persistence_updated.emit(status)
+
+    def stop(self, timeout=5.0):
         """Stop worker threads."""
         workers = [
             ("collector_worker", self.collector_worker),
@@ -682,7 +733,7 @@ class GPUMonitor(QObject):
             except RuntimeError:
                 pass
 
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + timeout
         for name, worker in workers:
             try:
                 remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))

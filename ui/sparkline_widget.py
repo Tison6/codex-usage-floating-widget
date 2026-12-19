@@ -22,6 +22,7 @@ class QuotaSparklineWidget(QWidget):
         self.setFixedHeight(64)
         self.setMinimumWidth(0)
         self.analysis_data: Dict[str, Any] = {}
+        self.series_data: List[Dict[str, Any]] = []
         self.accent = QColor(accent)
         self.scale: float = 1.0
         self.setAttribute(Qt.WA_Hover, True)
@@ -35,6 +36,12 @@ class QuotaSparklineWidget(QWidget):
     def set_analysis_data(self, data: Dict[str, Any]):
         """Update chart data and trigger repaint."""
         self.analysis_data = data
+        self.series_data = []
+        self.update()
+
+    def set_series_data(self, series: List[Dict[str, Any]]):
+        """Draw multiple weekly quota curves on the existing chart grid."""
+        self.series_data = [item for item in series if item.get("points")]
         self.update()
 
     def paintEvent(self, event):
@@ -94,7 +101,10 @@ class QuotaSparklineWidget(QWidget):
 
         # 6. Actual Usage Curve
         curve_points: List[Tuple[float, float]] = self.analysis_data.get("curve_points", [])
-        if curve_points:
+        if self.series_data:
+            for series in self.series_data:
+                self._draw_series(painter, series.get("points", []), series.get("color", "#3B82F6"), chart_w, chart_h, pad_l, pad_t)
+        elif curve_points:
             pixel_points = []
             for t_norm, r_norm in curve_points:
                 px = pad_l + (t_norm * chart_w)
@@ -148,3 +158,31 @@ class QuotaSparklineWidget(QWidget):
             painter.drawText(QPointF(x, y_text), text)
 
         painter.end()
+
+    def _draw_series(self, painter, points, color, chart_w, chart_h, pad_l, pad_t):
+        pixel_points = [
+            QPointF(pad_l + float(t_norm) * chart_w,
+                    pad_t + (100.0 - float(remaining)) / 100.0 * chart_h)
+            for t_norm, remaining in points
+        ]
+        if not pixel_points:
+            return
+
+        accent = QColor(color)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 90))
+        painter.drawEllipse(pixel_points[-1], 4.5, 4.5)
+        painter.setBrush(accent.lighter(155))
+        painter.drawEllipse(pixel_points[-1], 2.0, 2.0)
+
+        if len(pixel_points) < 2:
+            return
+        pen = QPen(accent.lighter(115), 1.8)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        path = QPainterPath()
+        path.moveTo(pixel_points[0])
+        for point in pixel_points[1:]:
+            path.lineTo(point)
+        painter.drawPath(path)

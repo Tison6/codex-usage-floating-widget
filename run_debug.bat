@@ -1,19 +1,13 @@
 @echo off
 chcp 65001 > nul
 cd /d "%~dp0"
-echo ========================================================
-echo [codex-usage-floating-widget] Starting in Console Debug Mode
-echo ========================================================
-echo.
-
-python "main.py"
+set "WIDGET_PYTHON=python.exe"
+if exist "C:\ProgramData\Anaconda3\python.exe" set "WIDGET_PYTHON=C:\ProgramData\Anaconda3\python.exe"
+if exist "C:\Python313\python.exe" set "WIDGET_PYTHON=C:\Python313\python.exe"
+if exist "%~dp0.venv\Scripts\python.exe" set "WIDGET_PYTHON=%~dp0.venv\Scripts\python.exe"
+"%WIDGET_PYTHON%" "%~dp0main.py"
 if errorlevel 1 (
-    echo.
-    echo ========================================================
-    echo [Error] Startup failed.
-    echo If dependencies are missing, run:
-    echo     pip install -r requirements.txt
-    echo ========================================================
-    echo.
+    echo Startup failed. See error.log in this folder.
+    echo To install dependencies, use the same Python with -m pip install -r requirements.txt
     pause
 )

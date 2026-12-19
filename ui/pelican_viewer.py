@@ -21,30 +21,8 @@ from PyQt5.QtCore import Qt, pyqtSignal, QObject
 from PyQt5.QtGui import QPixmap, QImage, QColor, QFont, QCursor
 
 
-SCROLL_STYLE = """
-    QScrollArea {
-        background: transparent;
-        border: none;
-    }
-    QScrollBar:vertical {
-        border: none;
-        background: rgba(255, 255, 255, 0.03);
-        width: 6px;
-        margin: 0px;
-        border-radius: 3px;
-    }
-    QScrollBar::handle:vertical {
-        background: rgba(255, 255, 255, 0.2);
-        border-radius: 3px;
-        min-height: 25px;
-    }
-    QScrollBar::handle:vertical:hover {
-        background: rgba(59, 130, 246, 0.5);
-    }
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-        height: 0px;
-    }
-"""
+from ui.provider_rating import ProviderRatingButton
+from ui.styles import SCROLL_AREA_STYLE as SCROLL_STYLE
 
 
 class PelicanDownloadManager(QObject):
@@ -360,6 +338,11 @@ class PelicanViewerDialog(QDialog):
         btn_close.clicked.connect(self.close)
 
         header.addWidget(self.title_lbl)
+        config = getattr(self.aihub_client, "config", None)
+        if config is not None:
+            rating = ProviderRatingButton(config, parent=self)
+            rating.bind(self.operator_code)
+            header.addWidget(rating)
         header.addWidget(self.status_lbl)
         header.addStretch()
         header.addWidget(btn_close)

@@ -21,8 +21,10 @@ config.json
 
 # Logs & Temporary files
 *.log
+*.log.[0-9]*
 *.tmp
 *.bak
+.diagnose*.py
 target/
 build/
 dist/
@@ -33,3 +35,6 @@ dist/
 *.sublime-project
 *.sublime-workspace
 
+# Rebuildable local development environments
+.venv/
+venv/

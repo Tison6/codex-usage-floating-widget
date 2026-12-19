@@ -8,6 +8,7 @@ from typing import List, Dict, Any
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QProgressBar, QFrame, QScrollArea, QLayout
 )
+from ui.styles import SCROLL_AREA_STYLE
 from PyQt5.QtCore import Qt
 
 
@@ -126,7 +127,7 @@ class BatteryView(QWidget):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.scroll_area.setStyleSheet(SCROLL_AREA_STYLE)
         self.scroll_area.setWidget(self.list_container)
         self.main_layout.addWidget(self.scroll_area)
 

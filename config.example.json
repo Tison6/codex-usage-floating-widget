@@ -6,11 +6,18 @@
   "auto_snap": true,
   "opacity": 0.95,
   "theme": "dark",
+  "log_level": "INFO",
   "bt_interval_sec": 10,
   "codex_interval_sec": 60,
   "claude_interval_sec": 60,
   "claude_auth_file_path": "~/.claude/.credentials.json",
   "relay_interval_sec": 60,
+  "aihub_metric_color_ranges": {
+    "multiplier": {"red": 0.20, "green": 0.10},
+    "cache": {"red": 85.0, "green": 100.0},
+    "success": {"red": 90.0, "green": 100.0},
+    "tps": {"red": 30.0, "green": 60.0}
+  },
   "auth_file_path": "~/.codex/auth.json",
   "square_api_key": "",
   "aihub_email": "",

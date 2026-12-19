@@ -7,18 +7,20 @@ click-to-expand, auto-collapse on focus loss, and health-based color transitions
 
 from typing import List, Dict, Any, Optional
 from datetime import datetime
+from html import escape
+import logging
 import os
 import sys
 import time
 import ctypes
 from ctypes import wintypes
-import psutil
+from PyQt5 import sip
 
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFrame, QScrollArea, QSizePolicy, QMenu, QAction, QApplication, QDesktopWidget, QGraphicsDropShadowEffect, QDialog, QToolTip
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QStyle, QStyleOptionButton, QStylePainter,
+    QFrame, QScrollArea, QSizePolicy, QMenu, QAction, QApplication, QDesktopWidget, QGraphicsDropShadowEffect, QDialog, QToolTip, QMessageBox, QPlainTextEdit
 )
-from PyQt5.QtCore import Qt, QPoint, QTimer, QThread, pyqtSignal, QEvent, QObject
+from PyQt5.QtCore import Qt, QPoint, QRect, QTimer, QThread, pyqtSignal, QEvent, QObject, QSignalBlocker
 from PyQt5.QtGui import QColor, QCursor, QFont
 
 from core.config_manager import ConfigManager, SCALE_OPTIONS
@@ -28,10 +30,15 @@ from core.claude_client import ClaudeUsageClient
 from core.quota_tracker import QuotaTracker
 from core.codex_activity_tracker import CodexActivityTracker
 from core.claude_activity_tracker import ClaudeActivityTracker
+from core.antigravity_client import AntigravityQuotaClient
 from core.square_client import SquareAPIClient
+from core.square_alerts import FLASH_INTERVAL_MS, confirm_changes, track_ratio_changes
 from core.aihub_client import AIHubClient
+from core.aihub_alerts import border_alert, iq_role_colors, iq_role_states, pending_alerts
 from core.server_monitor import MultiServerMonitor, get_hex_for_cpu
 from core.gpu_monitor import GPUMonitor, get_hex_for_gpu_vram
+from ui.mini_group_label import MiniGroupLabel
+from ui.antigravity_view import AntigravityQuotaView
 from ui.battery_view import BatteryView
 from ui.codex_view import CodexQuotaView
 from ui.status_light import CodexStatusLight
@@ -39,9 +46,75 @@ from ui.settings_dialog import SettingsDialog
 from ui.relay_view import RelayStationView
 from ui.gpu_view import GPUServerView
 from ui.pelican_viewer import PelicanViewerDialog
-from ui.icons import get_claude_pixmap, get_openai_pixmap, get_cpu_pixmap, get_nvidia_pixmap
+from ui.icons import get_antigravity_pixmap, get_claude_pixmap, get_openai_pixmap, get_cpu_pixmap, get_nvidia_pixmap
+from ui.quota_display import format_quota_value, quota_health_color, quota_value_markup
 from ui.typography import pixel_font
+from ui.display_geometry import (
+    dpi_compensation, is_display_notification, native_display_handle, native_window_dpi,
+    watch_windows_session, window_screen,
+)
 from ui.styles import MAIN_STYLESHEET, get_main_stylesheet
+from ui.aihub_automation import (
+    AutomationController, AutomationSettingsDialog, AutomationStatusDialog, RESULT_LABELS, options, scope_for,
+)
+
+
+LOG = logging.getLogger("widget.display")
+DISPLAY_CHECK_DELAYS_MS = (250, 750, 2000)
+
+
+class ClickableMiniGroupLabel(MiniGroupLabel):
+    """Show the main group below the capsule and open its quality details on click."""
+
+    def __init__(self, owner):
+        super().__init__(owner, clickable=True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("点击查看 AIHub 质量检测详情")
+
+    def sync(self, owner, group, color):
+        super().sync(owner, group, color)
+        if self.isVisible():
+            width = self.fontMetrics().horizontalAdvance(group) + 8
+            x = owner.x() + (owner.width() - width) // 2
+            screen = window_screen(owner)
+            if screen is not None:
+                area = screen.availableGeometry()
+                x = max(area.left(), min(x, area.right() - width + 1))
+            y = self.y()
+            self.clearMask()
+            self.setGeometry(x, y, width, self.height())
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            event.accept()
+            self.parentWidget().open_iq_status(show_group_details=True)
+            return
+        super().mouseReleaseEvent(event)
+
+
+class AlertReasonButton(QPushButton):
+    """Keep the alert on one line without widening the title bar."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("AlertReason")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setEnabled(False)
+
+    def paintEvent(self, event):
+        painter = QStylePainter(self)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, max(0, self.width() - 12))
+        painter.drawControl(QStyle.CE_PushButton, option)
 
 
 USER32 = None
@@ -62,12 +135,7 @@ if sys.platform == "win32":
 
 def get_health_color(percent: int) -> str:
     """Return health color dynamically based on remaining percentage."""
-    if percent > 50:
-        return "#10B981"  # Healthy Green (>50%)
-    elif percent >= 20:
-        return "#F59E0B"  # Amber/Orange (20%~50%)
-    else:
-        return "#EF4444"  # Alert Red (<20%)
+    return quota_health_color(percent)
 
 
 class BluetoothScanWorker(QThread):
@@ -105,34 +173,52 @@ class RelayFetchWorker(QThread):
     square_ready = pyqtSignal(dict)
     aihub_ready = pyqtSignal(dict)
 
-    def __init__(self, square_client: SquareAPIClient, aihub_client: AIHubClient, force: bool = False):
+    def __init__(self, square_client: SquareAPIClient, aihub_client: AIHubClient, force: bool = False,
+                 model: str = ""):
         super().__init__()
         self.sq_client = square_client
         self.ai_client = aihub_client
         self.force = force
+        self.model = model
 
     def run(self):
         try:
+            if self.sq_client is None:
+                return
             sq = self.sq_client.fetch_data(force=self.force)
             self.square_ready.emit(sq)
         except Exception as e:
             self.square_ready.emit({"success": False, "error": str(e)})
 
         try:
-            ai = self.ai_client.fetch_data(force=self.force)
+            if self.ai_client is None:
+                return
+            ai = self.ai_client.fetch_data(force=self.force, model=self.model)
             self.aihub_ready.emit(ai)
         except Exception as e:
             self.aihub_ready.emit({"success": False, "error": str(e)})
 
 
+class AIHubFetchWorker(RelayFetchWorker):
+    def run(self):
+        try:
+            self.snapshot_scope = self.ai_client.snapshot_scope_id()
+            data = self.ai_client.fetch_data(force=self.force, model=self.model)
+            self.aihub_ready.emit(data)
+        except Exception:
+            self.aihub_ready.emit({"success": False, "error": "AIHub 刷新失败",
+                                   "reference_model": (self.model or "").strip() or None})
+
+
 class CodexActivityWorker(QThread):
     """Check Codex activity without scanning session files on the UI thread."""
-    activity_ready = pyqtSignal(bool, bool)
+    activity_ready = pyqtSignal(bool, bool, object)
 
     def __init__(self, tracker: CodexActivityTracker, claude_tracker):
         super().__init__()
         self.tracker = tracker
         self.claude_tracker = claude_tracker
+        self.antigravity_client = AntigravityQuotaClient()
 
     def run(self):
         try:
@@ -143,7 +229,18 @@ class CodexActivityWorker(QThread):
             claude_running, _ = self.claude_tracker.check_is_running()
         except Exception:
             claude_running = False
-        self.activity_ready.emit(is_running, claude_running)
+        try:
+            antigravity_running = self.antigravity_client.check_task_running()
+        except Exception:
+            antigravity_running = None
+        self.activity_ready.emit(is_running, claude_running, antigravity_running)
+
+
+class AntigravityQuotaWorker(QThread):
+    quota_ready = pyqtSignal(dict)
+
+    def run(self):
+        self.quota_ready.emit(AntigravityQuotaClient().fetch())
 
 
 class ToolTipZOrderFilter(QObject):
@@ -173,10 +270,15 @@ class FloatingWidget(QWidget):
         self.claude_tracker = QuotaTracker(history_name="claude_quota_history.json")
         self._claude_worker = None
         self._watched_screen = None
-        self._display_update_timer = QTimer(self)
-        self._display_update_timer.setSingleShot(True)
-        self._display_update_timer.setInterval(300)
-        self._display_update_timer.timeout.connect(self._refresh_display_metrics)
+        self._watched_display_window = None
+        self._session_hwnd = None
+        self._last_display_calibration = None
+        self._display_update_timer = QTimer(self, singleShot=True)
+        self._display_update_timer.timeout.connect(self._run_display_update)
+        self._codex_retry_timer = QTimer(self)
+        self._codex_retry_timer.setSingleShot(True)
+        self._codex_retry_timer.timeout.connect(self._retry_codex_quota)
+        self._codex_retry_attempts = 0
         
         # State variables
         self.is_mini = self.cfg.get("is_mini_mode", False)
@@ -185,6 +287,7 @@ class FloatingWidget(QWidget):
         saved_pos = self.cfg.get("window_pos", [100, 100])
         screen = QApplication.screenAt(QPoint(*saved_pos)) or QApplication.primaryScreen()
         self.widget_scale = self._fit_scale(self.requested_scale, screen)
+        self.mini_scale = self._fit_scale(self.requested_scale, screen, mini=True)
 
         # Tooltip Z-order event filter (prevents QToolTip from being drawn behind the topmost widget)
         self._tooltip_filter = ToolTipZOrderFilter(self)
@@ -205,16 +308,21 @@ class FloatingWidget(QWidget):
         self._bt_worker: Optional[BluetoothScanWorker] = None
         self._codex_worker: Optional[CodexFetchWorker] = None
         self._relay_worker: Optional[RelayFetchWorker] = None
+        self._aihub_fetch_worker = None
+        self._aihub_configuration_revision = 0
+        self._aihub_refresh_pending = False
+        self._square_refresh_pending = False
         self._activity_worker: Optional[CodexActivityWorker] = None
+        self._antigravity_worker: Optional[AntigravityQuotaWorker] = None
+        self._antigravity_quota_result = None
         self.activity_tracker = CodexActivityTracker(self.cfg.get("codex_home"))
         self.claude_activity_tracker = ClaudeActivityTracker()
         
         # Relay Station clients
-        self.square_client = SquareAPIClient(self.cfg.get("square_api_key"), config=self.cfg)
+        self.square_client = SquareAPIClient(config=self.cfg)
         self.aihub_client = AIHubClient(
             config=self.cfg,
-            email=self.cfg.get("aihub_email", ""),
-            password=self.cfg.get("aihub_password", ""),
+            openai_market_only=True,
         )
         
         # Multi-Server CPU Monitor (quad, e5, 8375c)
@@ -234,10 +342,26 @@ class FloatingWidget(QWidget):
         )
         self.gpu_monitor.realtime_updated.connect(self.on_gpu_data_updated)
         self.gpu_monitor.start()
+        from core.history_storage import HistoryStorage
+        from core.history_retention import HistoryRetention
+        self.history_retention = HistoryRetention(self.cfg, HistoryStorage(
+            self.aihub_client.metrics_history_db, self.gpu_monitor.db_path,
+            os.path.join(os.path.dirname(self.cfg.config_path), "data", "aihub_automation.sqlite3")), self)
         
         # Window setup
         self.init_window_flags()
         self.init_ui()
+        self.square_flash_timer = QTimer(self)
+        self.square_flash_timer.setInterval(FLASH_INTERVAL_MS)
+        self.square_flash_timer.timeout.connect(self._advance_square_flash)
+        self._refresh_square_alert()
+        self.aihub_automation = AutomationController(self.cfg, self.aihub_client, self)
+        self.aihub_automation.updated.connect(self.update_iq_status)
+        self.aihub_automation.provider_tests_updated.connect(self.relay_view.update_provider_tests)
+        self.relay_view.update_provider_tests(self.aihub_automation.provider_tests)
+        self.aihub_automation.alerts_changed.connect(self._refresh_border_alert)
+        self.aihub_automation.configuration_changed.connect(self._on_aihub_configuration_changed)
+        self.update_iq_status(self.aihub_automation.status)
         self.apply_theme_and_opacity()
         self.restore_position()
         
@@ -248,7 +372,7 @@ class FloatingWidget(QWidget):
         self.refresh_all_data(force=True)
 
     def init_window_flags(self):
-        """Set frameless, tool window (hidden from taskbar), translucent, and stay-on-top flags."""
+        """Set a frameless taskbar window with transparency and optional topmost mode."""
         flags = Qt.FramelessWindowHint | Qt.Tool
         if self.cfg.get("always_on_top", True):
             flags |= Qt.WindowStaysOnTopHint
@@ -256,7 +380,25 @@ class FloatingWidget(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFont(pixel_font("Segoe UI", max(7, round(10 * self.widget_scale))))
-        self.setStyleSheet(get_main_stylesheet(self.widget_scale))
+        FloatingWidget._apply_main_stylesheet(self)
+
+    def _apply_main_stylesheet(self):
+        colors = dict(self.cfg.get("activity_colors") or {})
+        harness_colors = self.cfg.get("harness_colors") or {}
+        running_count = sum((getattr(self, "_codex_running", False),
+                             getattr(self, "_claude_running", False),
+                             getattr(self, "_antigravity_running", False)))
+        if running_count >= 2:
+            color = QColor(harness_colors.get("multiple", "#EF4444"))
+            colors["both"] = color.name().upper() if color.isValid() else "#EF4444"
+        elif getattr(self, "_antigravity_running", False):
+            color = QColor(harness_colors.get("antigravity", "#E6FF00"))
+            colors["codex"] = color.name().upper() if color.isValid() else "#E6FF00"
+        window_style = get_main_stylesheet(
+            self.widget_scale, colors, self.cfg.get("square_alert_colors"),
+            self.cfg.get("aihub_automation"))
+        if self.styleSheet() != window_style:
+            self.setStyleSheet(window_style)
 
     def init_ui(self):
         """Build widget layout for both Expanded and Mini modes."""
@@ -298,7 +440,9 @@ class FloatingWidget(QWidget):
         
         title_bar.addWidget(self.title_icon)
         title_bar.addWidget(self.title_text)
-        title_bar.addStretch()
+        self.alert_reason_button = AlertReasonButton(self.expanded_container)
+        self.alert_reason_button.clicked.connect(self._acknowledge_header_alerts)
+        title_bar.addWidget(self.alert_reason_button, 1)
         title_bar.addWidget(self.btn_mini_toggle)
         title_bar.addWidget(self.btn_settings)
         self.exp_layout.addLayout(title_bar)
@@ -332,11 +476,15 @@ class FloatingWidget(QWidget):
         )
         self.claude_view.refresh_requested.connect(lambda: self.fetch_claude_async(force=True))
         left_layout.addWidget(self.claude_view)
+        self.claude_view.setVisible(bool(self.cfg.get("claude_quota_enabled", True)))
 
         # Codex Quota View
         self.codex_view = CodexQuotaView(self.quota_tracker, self.left_col, scale=self.widget_scale)
         self.codex_view.refresh_requested.connect(lambda: self.fetch_codex_async(force=True))
         left_layout.addWidget(self.codex_view)
+
+        self.antigravity_view = AntigravityQuotaView(self.left_col, scale=self.widget_scale)
+        left_layout.addWidget(self.antigravity_view)
         left_layout.addStretch()
         self.left_col.installEventFilter(self)
         self.left_scroll = QScrollArea(self.cols_widget)
@@ -360,11 +508,15 @@ class FloatingWidget(QWidget):
         mid_layout.setContentsMargins(0, 0, 0, 0)
         mid_layout.setSpacing(6)
         
-        self.relay_view = RelayStationView(self.mid_col, scale=self.widget_scale)
+        self.relay_view = RelayStationView(self.mid_col, scale=self.widget_scale, config=self.cfg)
+        self.relay_view.aihub_model_combo.activated[int].connect(self._save_aihub_reference_model)
+        self.relay_view.set_metric_color_ranges(self.cfg.get("aihub_metric_color_ranges"))
+        self.relay_view.automation_history_requested.connect(self.open_iq_status)
+        self.relay_view.automation_settings_requested.connect(self.open_aihub_quality_settings)
         self.relay_view.filter_dialog_requested.connect(self.open_square_filter_dialog)
+        self.relay_view.square_changes_requested.connect(self.open_square_changes)
         self.relay_view.aihub_filter_requested.connect(self.open_aihub_filter_dialog)
         self.relay_view.history_timeline_requested.connect(self.open_aihub_history_dialog)
-        self.relay_view.aihub_mode_toggled.connect(self.on_aihub_mode_toggled)
         self.relay_view.refresh_requested.connect(lambda: self.fetch_relay_async(force=True))
         mid_layout.addWidget(self.relay_view, 1)
         cols_layout.addWidget(self.mid_col, 1)
@@ -389,18 +541,22 @@ class FloatingWidget(QWidget):
         
         self.exp_layout.addWidget(self.cols_widget)
         self.root_layout.addWidget(self.expanded_container)
-        
-        # -------------------------------------------------------------
-        # 2. Mini Mode Container (2-row compact layout, click anywhere to expand)
-        # -------------------------------------------------------------
+
+        self._init_mini_ui()
+        self.update_mini_scale_styling()
+        self._apply_expanded_spacing()
+        self.update_mode_visibility()
+
+    def _init_mini_ui(self):
         self.mini_container = QWidget(self)
         self.mini_container.setObjectName("MiniWidget")
         self.mini_container.setCursor(Qt.PointingHandCursor)
         self.mini_container.setToolTip("点击展开状态小组件 (按住可自由拖拽)")
         
-        self.mini_vbox = QVBoxLayout(self.mini_container)
+        self.mini_vbox = QGridLayout(self.mini_container)
         self.mini_vbox.setContentsMargins(6, 2, 6, 2)
         self.mini_vbox.setSpacing(1)
+        self.mini_vbox.setColumnStretch(0, 1)
 
         # === Row 1 (Top): 1 BT + 5 GPUs + 3 GPU-Server CPUs ===
         self.row1_layout = QHBoxLayout()
@@ -459,12 +615,23 @@ class FloatingWidget(QWidget):
             self.row1_layout.addWidget(self.mini_gpu_cpu_labels[sid])
 
         self.row1_layout.addStretch()
-        self.mini_vbox.addLayout(self.row1_layout)
+        self.mini_vbox.addLayout(self.row1_layout, 0, 0, 1, 2)
 
         # === Row 2 (Bottom): OpenAI Quotas + Battery + CPUs ===
         self.row2_layout = QHBoxLayout()
         self.row2_layout.setContentsMargins(0, 0, 0, 0)
         self.row2_layout.setSpacing(max(1, int(round(2 * self.widget_scale))))
+
+        self.mini_antigravity_icon = QLabel(self.mini_container)
+        self.mini_antigravity_icon.setAccessibleName("Antigravity 配额")
+        self.mini_antigravity_icon.setToolTip("Antigravity 周配额")
+        self.mini_antigravity_quota = QLabel("—", self.mini_container)
+        self.mini_antigravity_quota.setTextFormat(Qt.RichText)
+        self.mini_antigravity_quota.setToolTip("Antigravity 周配额，Gemini · Claude/GPT")
+        self.mini_antigravity_sep = QLabel("|", self.mini_container)
+        self.row2_layout.addWidget(self.mini_antigravity_icon)
+        self.row2_layout.addWidget(self.mini_antigravity_quota)
+        self.row2_layout.addWidget(self.mini_antigravity_sep)
 
         self.mini_claude_icon = QLabel(self.mini_container)
         self.mini_claude_5h = QLabel("--", self.mini_container)
@@ -517,11 +684,12 @@ class FloatingWidget(QWidget):
             self.row2_layout.addWidget(self.mini_srv_labels[sid])
 
         self.row2_layout.addStretch()
-        self.mini_vbox.addLayout(self.row2_layout)
+        self.mini_vbox.addLayout(self.row2_layout, 1, 0, 1, 2)
 
         # Ensure clicks anywhere on labels trigger container expand
         all_mini_widgets = [
             self.mini_nvidia_icon,
+            self.mini_antigravity_icon, self.mini_antigravity_quota, self.mini_antigravity_sep,
             *self.mini_gpu_labels, *self.mini_gpu_dots,
             self.mini_sep_gpu_cpu,
             *self.mini_gpu_cpu_labels.values(), *self.mini_gpu_cpu_dots,
@@ -537,35 +705,41 @@ class FloatingWidget(QWidget):
         self.mini_container.mouseReleaseEvent = self.mouseReleaseEvent
         
         self.root_layout.addWidget(self.mini_container)
-        
-        # Apply scaled styling to mini labels & icons
-        self.update_mini_scale_styling()
-        
-        # Apply initial mode display
-        self._apply_expanded_spacing()
-        self.update_mode_visibility()
+        self.mini_group_label = ClickableMiniGroupLabel(self)
+        self._mini_main_group = ""
+        self._mini_group_color = "#94A3B8"
 
     def get_mini_font_size(self, base_px: int = 10) -> int:
         """Calculate scaled font size for mini capsule items."""
-        return max(7, int(round(base_px * self.widget_scale + 1e-5)))
+        return max(7, int(round(base_px * self.mini_scale + 1e-5)))
 
     def update_mini_scale_styling(self):
         """Update fonts, icon sizes, and layout paddings for mini capsule based on scale."""
         if not hasattr(self, "mini_container"):
             return
 
+        scale = self.mini_scale
+
         # 1. Margins and Spacing
-        pad_x = max(3, int(round(5 * self.widget_scale)))
-        pad_y = max(1, int(round(2 * self.widget_scale)))
+        pad_x = max(3, int(round(5 * scale)))
+        pad_y = max(1, int(round(2 * scale)))
         self.mini_vbox.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
-        self.mini_vbox.setSpacing(max(1, int(round(1 * self.widget_scale))))
+        self.mini_vbox.setSpacing(max(1, int(round(1 * scale))))
         
-        spacing = max(1, int(round(2 * self.widget_scale)))
+        spacing = max(1, int(round(2 * scale)))
         self.row1_layout.setSpacing(spacing)
         self.row2_layout.setSpacing(spacing)
+        self.mini_vbox.setHorizontalSpacing(max(4, round(5 * scale)))
+
+        icon_sz = max(9, int(round(13 * scale)))
+        ag_icon_size = icon_sz
+        self.mini_antigravity_icon.setFixedSize(ag_icon_size, ag_icon_size)
+        self.mini_antigravity_icon.setPixmap(get_antigravity_pixmap(ag_icon_size))
+        self.mini_antigravity_icon.setAlignment(Qt.AlignCenter)
+        self.mini_antigravity_quota.setStyleSheet(
+            f"font-size: {self.get_mini_font_size(9)}px;")
 
         # 2. Icon sizes
-        icon_sz = max(9, int(round(13 * self.widget_scale)))
         self.mini_nvidia_icon.setPixmap(get_nvidia_pixmap(icon_sz))
         self.mini_openai_icon.setPixmap(get_openai_pixmap(icon_sz))
         self.mini_claude_icon.setPixmap(get_claude_pixmap(icon_sz))
@@ -574,10 +748,11 @@ class FloatingWidget(QWidget):
         # 3. Separators & Dots
         sep_fs = self.get_mini_font_size(9)
         dot_fs = self.get_mini_font_size(9)
-        sep_style = f"font-size: {sep_fs}px; color: #4B5563; font-weight: 400; padding: 0 {max(1, int(round(2 * self.widget_scale)))}px;"
+        sep_style = f"font-size: {sep_fs}px; color: #4B5563; font-weight: 400; padding: 0 {max(1, int(round(2 * scale)))}px;"
         dot_style = f"font-size: {dot_fs}px; color: #6B7280; font-weight: 400;"
 
         self.mini_claude_sep.setStyleSheet(sep_style)
+        self.mini_antigravity_sep.setStyleSheet(sep_style)
         self.mini_claude_dot.setStyleSheet(dot_style)
         self.mini_sep1.setStyleSheet(sep_style)
         self.mini_sep_gpu_cpu.setStyleSheet(sep_style)
@@ -591,7 +766,9 @@ class FloatingWidget(QWidget):
             dot.setStyleSheet(dot_style)
 
         # 4. Re-apply border color state
-        self._set_status_light_running(getattr(self, "_codex_running", False), getattr(self, "_claude_running", False))
+        self._set_status_light_running(getattr(self, "_codex_running", False),
+                                       getattr(self, "_claude_running", False),
+                                       getattr(self, "_antigravity_running", False))
 
         # 5. Re-render labels with new scaled font sizes
         self._render_mini_bluetooth()
@@ -599,36 +776,24 @@ class FloatingWidget(QWidget):
         self.update_mini_claude_display()
         self._render_mini_server_cpu()
         self._render_mini_gpu()
+        if hasattr(self, "aihub_automation"):
+            self.update_iq_status(self.aihub_automation.status)
 
     def _recenter_around(self, center_point):
         """Reposition window so that its center matches center_point while staying within screen bounds."""
-        if not center_point or center_point.x() < -1000 or center_point.y() < -1000:
-            screen = QApplication.primaryScreen().availableGeometry()
-            center_point = QPoint(screen.right() - 150, screen.top() + 100)
+        screen = QApplication.screenAt(center_point) if center_point is not None else None
+        if screen is None:
+            screen = window_screen(self)
+            if screen is None:
+                return
+            area = screen.availableGeometry()
+            center_point = QPoint(area.right() - 150, area.top() + 100)
 
         w = self.width()
         h = self.height()
-        
-        new_x = center_point.x() - w // 2
-        new_y = center_point.y() - h // 2
-        
-        screen = QApplication.screenAt(center_point)
-        if not screen:
-            screen = QApplication.primaryScreen()
-        if screen:
-            s_geo = screen.availableGeometry()
-            # Clamp vertically
-            if new_y < s_geo.top() + 6:
-                new_y = s_geo.top() + 6
-            elif new_y + h > s_geo.bottom() - 6:
-                new_y = max(s_geo.top() + 6, s_geo.bottom() - h - 6)
-                
-            # Clamp horizontally
-            if new_x < s_geo.left() + 6:
-                new_x = s_geo.left() + 6
-            elif new_x + w > s_geo.right() - 6:
-                new_x = max(s_geo.left() + 6, s_geo.right() - w - 6)
-                
+        area = screen.availableGeometry()
+        new_x = max(area.left() + 6, min(center_point.x() - w // 2, area.right() - w - 6))
+        new_y = max(area.top() + 6, min(center_point.y() - h // 2, area.bottom() - h - 6))
         self.move(new_x, new_y)
         self.cfg.set("window_pos", [new_x, new_y])
 
@@ -657,8 +822,11 @@ class FloatingWidget(QWidget):
             self.update_mode_visibility()
             
             center_to_use = old_center
-            if not getattr(self, "_expanded_dragged", False) and hasattr(self, "_last_mini_center"):
-                center_to_use = self._last_mini_center
+            mini_center = getattr(self, "_last_mini_center", None)
+            if mini_center is not None and not getattr(self, "_expanded_dragged", False):
+                current_screen = window_screen(self)
+                if current_screen is not None and QApplication.screenAt(mini_center) is current_screen:
+                    center_to_use = mini_center
                 
             self._recenter_around(center_to_use)
 
@@ -685,7 +853,7 @@ class FloatingWidget(QWidget):
 
     def _check_auto_collapse_safety(self):
         """Safety check to auto-collapse if window is expanded but lost active focus."""
-        if self.is_mini:
+        if self.is_mini or self._user_hidden:
             return
         if time.time() - getattr(self, "_expand_timestamp", 0) < 0.6:
             return
@@ -702,17 +870,19 @@ class FloatingWidget(QWidget):
             if self.isMinimized() and not getattr(self, "_user_hidden", False):
                 QTimer.singleShot(0, self.ensure_topmost)
         elif event.type() in (QEvent.ActivationChange, QEvent.WindowDeactivate):
-            if not self.isActiveWindow() and not self.is_mini:
+            if not self.isActiveWindow() and not self.is_mini and not self._user_hidden:
                 # Do not collapse if user is interacting with an open dialog or menu
                 if not self._has_active_modal_or_dialog():
                     self.collapse_to_mini()
         super().changeEvent(event)
 
     def nativeEvent(self, eventType, message):
-        """Intercept Windows messages to prevent Win+D from moving or minimizing the floating widget."""
-        if sys.platform == "win32" and eventType == "windows_generic_MSG":
+        """Observe display notifications and protect the floating widget from Win+D."""
+        if sys.platform == "win32" and bytes(eventType) == b"windows_generic_MSG":
             try:
                 msg = wintypes.MSG.from_address(int(message))
+                if is_display_notification(msg.message, msg.wParam):
+                    self._schedule_display_update()
                 # WM_SYSCOMMAND (0x0112): Block SC_MINIMIZE (0xF020)
                 if msg.message == 0x0112 and (msg.wParam & 0xFFF0) == 0xF020:
                     if not getattr(self, "_user_hidden", False):
@@ -737,11 +907,38 @@ class FloatingWidget(QWidget):
                 pass
         return super().nativeEvent(eventType, message)
 
+    def _sync_mini_group(self):
+        label = getattr(self, "mini_group_label", None)
+        if label is not None:
+            label.sync(self, self._mini_main_group, self._mini_group_color)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._sync_mini_group()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_mini_group()
+
     def hideEvent(self, event):
         """Catch accidental system hiding (e.g. Win+D or screen power cycle) and resurrect."""
         if not getattr(self, "_user_hidden", False) and not getattr(self, "_closing", False):
             QTimer.singleShot(150, self.ensure_topmost)
+        if hasattr(self, "mini_group_label"):
+            self.mini_group_label.hide()
         super().hideEvent(event)
+
+    def hide_to_tray(self):
+        self._user_hidden = True
+        self.hide()
+
+    def show_from_tray(self):
+        if self._closing:
+            return
+        self._user_hidden = False
+        self.ensure_topmost()
+        self.raise_()
+        self.activateWindow()
 
     def fix_tooltip_zorder(self):
         """Ensure any active QToolTip window is owned by this window and placed at the top of the topmost band."""
@@ -796,6 +993,8 @@ class FloatingWidget(QWidget):
             self.setFixedSize(base_w, base_h)
             self._schedule_content_resize()
 
+        self._sync_mini_group()
+
     def eventFilter(self, obj, event):
         if obj is getattr(self, "left_col", None) and event.type() == QEvent.LayoutRequest:
             self._schedule_content_resize()
@@ -811,8 +1010,13 @@ class FloatingWidget(QWidget):
         margins = self.exp_layout.contentsMargins()
         title = self.exp_layout.itemAt(0).sizeHint().height()
         desired = max(round(360 * self.widget_scale), content + title + margins.top() + margins.bottom() + self.exp_layout.spacing() + 4)
+        desired = round(desired * 1.25)
         screen = self.windowHandle().screen() if self.windowHandle() else QApplication.primaryScreen()
-        return min(desired, screen.availableGeometry().height() - 20)
+        if screen is None or sip.isdeleted(screen):
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return desired
+        return max(1, min(desired, screen.availableGeometry().height() - 20))
 
     def _schedule_content_resize(self):
         if getattr(self, "_height_update_pending", False):
@@ -827,10 +1031,7 @@ class FloatingWidget(QWidget):
         height = self._expanded_content_height()
         if height != self.height():
             self.setFixedSize(round(850 * self.widget_scale), height)
-            screen = self.windowHandle().screen() if self.windowHandle() else QApplication.primaryScreen()
-            area = screen.availableGeometry()
-            self.move(max(area.left(), min(self.x(), area.right() - self.width() + 1)),
-                      max(area.top(), min(self.y(), area.bottom() - self.height() + 1)))
+            self._keep_on_screen(window_screen(self))
 
     def _resize_mini_to_contents(self):
         if not self.is_mini:
@@ -838,14 +1039,21 @@ class FloatingWidget(QWidget):
         self.mini_vbox.invalidate()
         hint = self.mini_vbox.sizeHint()
         self.setFixedSize(
-            max(round(178 * self.widget_scale), hint.width() + 4),
-            max(round(35 * self.widget_scale), hint.height() + 4),
+            max(round(178 * self.mini_scale), hint.width() + 4),
+            max(round(35 * self.mini_scale), hint.height() + 4),
         )
 
     @staticmethod
-    def _fit_scale(requested, screen):
+    def _fit_scale(requested, screen, mini=False):
+        if screen is None or sip.isdeleted(screen):
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return max(0.5, float(requested))
         available = screen.availableGeometry()
-        return min(max(0.5, float(requested)), (available.width() - 20) / 850, (available.height() - 20) / 450)
+        width, height = (350, 55) if mini else (850, 450)
+        return max(0.1, min(max(0.5, float(requested)),
+                            (available.width() - 20) / width,
+                            (available.height() - 20) / height))
 
     def _apply_expanded_spacing(self):
         scale = self.widget_scale
@@ -859,18 +1067,40 @@ class FloatingWidget(QWidget):
         for col in (self.left_col, self.mid_col, self.right_col):
             col.layout().setSpacing(max(2, round(6 * scale)))
 
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.WinIdChange:
+            self._schedule_display_update()
+        return handled
+
     def showEvent(self, event):
         super().showEvent(event)
-        handle = self.windowHandle()
-        if handle and not getattr(self, "_screen_connected", False):
-            handle.screenChanged.connect(self._on_screen_changed)
+        self._sync_mini_group()
+        if not getattr(self, "_screen_connected", False):
             app = QApplication.instance()
             app.screenAdded.connect(self._schedule_display_update)
             app.screenRemoved.connect(self._schedule_display_update)
+            app.primaryScreenChanged.connect(self._schedule_display_update)
             self._screen_connected = True
-            self._watch_screen(handle.screen())
+        self._schedule_display_update()
+
+    def _watch_display_window(self, handle, hwnd):
+        previous = getattr(self, "_watched_display_window", None)
+        if handle is not previous:
+            if previous is not None and not sip.isdeleted(previous):
+                previous.screenChanged.disconnect(self._schedule_display_update)
+            self._watched_display_window = handle
+            if handle is not None:
+                handle.screenChanged.connect(self._schedule_display_update)
+        registered = getattr(self, "_session_hwnd", None)
+        if hwnd != registered:
+            if registered is not None:
+                watch_windows_session(registered, False)
+            self._session_hwnd = hwnd if hwnd is not None and watch_windows_session(hwnd, True) else None
 
     def _watch_screen(self, screen):
+        if screen is not None and sip.isdeleted(screen):
+            screen = QApplication.primaryScreen()
         if screen is self._watched_screen:
             return
         previous = self._watched_screen
@@ -879,6 +1109,7 @@ class FloatingWidget(QWidget):
                 previous.availableGeometryChanged.disconnect(self._schedule_display_update)
                 previous.geometryChanged.disconnect(self._schedule_display_update)
                 previous.logicalDotsPerInchChanged.disconnect(self._schedule_display_update)
+                previous.physicalDotsPerInchChanged.disconnect(self._schedule_display_update)
             except (RuntimeError, TypeError):
                 pass
         self._watched_screen = screen
@@ -886,24 +1117,67 @@ class FloatingWidget(QWidget):
             screen.availableGeometryChanged.connect(self._schedule_display_update)
             screen.geometryChanged.connect(self._schedule_display_update)
             screen.logicalDotsPerInchChanged.connect(self._schedule_display_update)
+            screen.physicalDotsPerInchChanged.connect(self._schedule_display_update)
 
     def _schedule_display_update(self, *args):
-        # RDP reconnects may emit several screen and DPI updates in succession.
-        self._display_update_timer.start()
+        timer = getattr(self, "_display_update_timer", None)
+        if timer is not None and not getattr(self, "_closing", False):
+            self._display_check_index = 0
+            timer.start(DISPLAY_CHECK_DELAYS_MS[0])
 
-    def _on_screen_changed(self, screen):
-        self._watch_screen(screen)
-        self._schedule_display_update()
+    def _run_display_update(self):
+        if self._closing:
+            return
+        self._display_check_index += 1
+        self._refresh_display_metrics()
+        # A screen change during layout may already have scheduled a fresh series.
+        if (not self._closing and not self._display_update_timer.isActive()
+                and self._display_check_index < len(DISPLAY_CHECK_DELAYS_MS)):
+            self._display_update_timer.start(DISPLAY_CHECK_DELAYS_MS[self._display_check_index])
+
+    def _check_display_recovery(self):
+        calibration = self._last_display_calibration
+        if calibration is not None and not self._display_update_timer.isActive():
+            _, _, last_dpr, compensation, *_ = calibration
+            # Qt can update the backing store DPR without emitting a screen DPI signal.
+            if compensation != 1.0 and self.devicePixelRatioF() != last_dpr:
+                self._schedule_display_update()
+
+    def _scales_for_display(self, screen, compensation):
+        requested = self.requested_scale * compensation
+        return self._fit_scale(requested, screen), self._fit_scale(requested, screen, mini=True)
 
     def _refresh_display_metrics(self):
-        handle = self.windowHandle()
-        screen = handle.screen() if handle else None
-        screen = screen or QApplication.primaryScreen()
-        if screen is not None:
-            self._watch_screen(screen)
-            self.set_scale(self.requested_scale, persist=False)
+        hwnd = native_display_handle(self)
+        self._watch_display_window(self.windowHandle(), hwnd)
+        screen = window_screen(self)
+        self._watch_screen(screen)
+        if screen is None:
+            return
+        native_dpi = native_window_dpi(hwnd)
+        qt_dpr = self.devicePixelRatioF()
+        compensation = dpi_compensation(native_dpi, qt_dpr)
+        scales = self._scales_for_display(screen, compensation)
+        if scales != (self.widget_scale, self.mini_scale):
+            self._apply_display_scale(screen, scales)
+        else:
+            self.update_mode_visibility()
+            self._keep_on_screen(screen)
+
+        calibration = (screen.name(), native_dpi, qt_dpr, compensation, self.requested_scale, *scales)
+        if calibration != self._last_display_calibration:
+            self._last_display_calibration = calibration
+            LOG.info("Display calibration screen=%r native_dpi=%s qt_dpr=%.3f compensation=%.3f "
+                     "requested=%.3f expanded=%.3f mini=%.3f mode=%s logical_size=%dx%d",
+                     *calibration, "mini" if self.is_mini else "expanded", self.width(), self.height())
 
     def _keep_on_screen(self, screen):
+        if getattr(self, "_is_dragging", False):
+            return
+        if screen is None or sip.isdeleted(screen):
+            screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        if screen is None:
+            return
         area = screen.availableGeometry()
         self.move(
             max(area.left(), min(self.x(), area.right() - self.width() + 1)),
@@ -913,16 +1187,19 @@ class FloatingWidget(QWidget):
     def set_scale(self, scale_val: float, persist: bool = True):
         """Set UI size scale and dynamically recompute all fonts, margins, and subviews."""
         self.requested_scale = max(0.5, float(scale_val))
-        handle = self.windowHandle()
-        screen = handle.screen() if handle else QApplication.screenAt(self.geometry().center())
-        screen = screen or QApplication.primaryScreen()
-        self.widget_scale = self._fit_scale(self.requested_scale, screen)
+        screen = window_screen(self)
         if persist:
             self.cfg.set("scale", self.requested_scale)
-        
+        native_dpi = native_window_dpi(native_display_handle(self))
+        compensation = dpi_compensation(native_dpi, self.devicePixelRatioF())
+        self._apply_display_scale(screen, self._scales_for_display(screen, compensation))
+
+    def _apply_display_scale(self, screen, scales):
+        self.widget_scale, self.mini_scale = scales
+
         # 1. Update window-level QSS stylesheet (dynamically scales all standard fonts)
         self.setFont(pixel_font("Segoe UI", max(7, round(10 * self.widget_scale))))
-        self.setStyleSheet(get_main_stylesheet(self.widget_scale))
+        self._apply_main_stylesheet()
         
         # 2. Update title bar buttons and icon
         title_fs = max(8, int(round(11 * self.widget_scale)))
@@ -948,6 +1225,7 @@ class FloatingWidget(QWidget):
             self.gpu_view.set_scale(self.widget_scale)
             
         self.claude_view.set_scale(self.widget_scale)
+        self.antigravity_view.set_scale(self.widget_scale)
         self._apply_expanded_spacing()
 
         # 5. Update mini capsule fonts, icon pixmaps, and spacings
@@ -1001,6 +1279,11 @@ class FloatingWidget(QWidget):
         self.activity_timer.timeout.connect(self.check_codex_activity_fast)
         self.activity_timer.start(2000)
 
+        self.antigravity_quota_timer = QTimer(self)
+        self.antigravity_quota_timer.timeout.connect(self._refresh_antigravity_async)
+        self.antigravity_quota_timer.start(5 * 60 * 1000)
+        QTimer.singleShot(500, self._refresh_antigravity_async)
+
         # 4. Relay Station timer (Square API & AIHub, every minute)
         self.relay_timer = QTimer(self)
         self.relay_timer.timeout.connect(lambda: self.fetch_relay_async(force=True))
@@ -1016,6 +1299,7 @@ class FloatingWidget(QWidget):
         # 6. Anti-disappearing and topmost watchdog timer (every 2.5s)
         self.watchdog_timer = QTimer(self)
         self.watchdog_timer.timeout.connect(self.ensure_topmost)
+        self.watchdog_timer.timeout.connect(self._check_display_recovery)
         self.watchdog_timer.start(2500)
 
     # -------------------------------------------------------------
@@ -1039,10 +1323,23 @@ class FloatingWidget(QWidget):
             self._activity_worker = None
         worker.deleteLater()
 
-    def _set_status_light_running(self, running: bool, claude_running: bool = False):
+    def _set_status_light_running(self, running: bool, claude_running: bool = False,
+                                  antigravity_running: Optional[bool] = None):
         self._codex_running = running
         self._claude_running = claude_running
-        state = "both" if running and claude_running else "codex" if running else "claude" if claude_running else "idle"
+        antigravity_running = antigravity_running is True
+        self._antigravity_running = antigravity_running
+        running_count = sum((running, claude_running, antigravity_running))
+        state = "both" if running_count >= 2 else "codex" if running or antigravity_running else "claude" if claude_running else "idle"
+        colors = dict(self.cfg.get("activity_colors") or {})
+        harness_colors = self.cfg.get("harness_colors") or {}
+        if running_count >= 2:
+            color = QColor(harness_colors.get("multiple", "#EF4444"))
+            colors["both"] = color.name().upper() if color.isValid() else "#EF4444"
+        elif antigravity_running:
+            color = QColor(harness_colors.get("antigravity", "#E6FF00"))
+            colors["codex"] = color.name().upper() if color.isValid() else "#E6FF00"
+        self._apply_main_stylesheet()
         for container in (self.mini_container, self.expanded_container):
             if container.property("activity_state") == state:
                 continue
@@ -1056,6 +1353,7 @@ class FloatingWidget(QWidget):
         self.scan_bluetooth_async()
         self.fetch_codex_async(force=force)
         self.fetch_claude_async(force=force)
+        self._refresh_antigravity_async()
         self.fetch_relay_async(force=force)
 
     def scan_bluetooth_async(self):
@@ -1127,6 +1425,7 @@ class FloatingWidget(QWidget):
         if not self.cfg.get("claude_quota_enabled", True):
             data = {"success": False, "disabled": True, "error": "额度检测已关闭"}
         self._current_claude_data = data
+        self.claude_view.setVisible(not data.get("disabled", False))
         self.claude_view.update_data(data)
         self._schedule_content_resize()
         self.update_mini_claude_display()
@@ -1141,6 +1440,9 @@ class FloatingWidget(QWidget):
 
     def fetch_codex_async(self, force: bool = False):
         """Run async thread for ChatGPT/Codex quota lookup."""
+        if self._closing:
+            return
+        self._codex_retry_timer.stop()
         if not self.cfg.get("codex_quota_enabled", True):
             self.on_codex_data_received({"success": False, "disabled": True, "error": "额度检测已关闭"})
             return
@@ -1169,23 +1471,42 @@ class FloatingWidget(QWidget):
         self._schedule_content_resize()
         self.update_mini_quota_display()
         
-        # If fetch failed (transient network or proxy hiccup), schedule a fast retry in 5s
-        if not data.get("success") and not data.get("disabled"):
-            QTimer.singleShot(5000, lambda: self.fetch_codex_async(force=True))
+        self._codex_retry_timer.stop()
+        if data.get("success") or data.get("disabled"):
+            self._codex_retry_attempts = 0
+        elif not self._closing and self._codex_retry_attempts < 3:
+            delay = (5000, 15000, 45000)[self._codex_retry_attempts]
+            self._codex_retry_attempts += 1
+            self._codex_retry_timer.start(delay)
             
         if not self.is_mini:
             self._schedule_content_resize()
 
-    def fetch_relay_async(self, force: bool = False):
+    def _retry_codex_quota(self):
+        if not self._closing and self.cfg.get("codex_quota_enabled", True):
+            self.fetch_codex_async(force=True)
+
+    def fetch_relay_async(self, force: bool = False, *, square: bool = True, aihub: bool = True):
         """Asynchronously fetch Square API and AIHub data in background."""
-        if self._relay_worker is not None:
+        if self._closing:
             return
-            
-        self._relay_worker = RelayFetchWorker(self.square_client, self.aihub_client, force=force)
-        self._relay_worker.square_ready.connect(self.on_square_data_received)
-        self._relay_worker.aihub_ready.connect(self.on_aihub_data_received)
-        self._relay_worker.finished.connect(self._on_relay_worker_finished)
-        self._relay_worker.start()
+        if square and self._relay_worker is not None and force:
+            self._square_refresh_pending = True
+        if square and self._relay_worker is None:
+            self._relay_worker = RelayFetchWorker(self.square_client, None, force=force)
+            self._relay_worker.square_ready.connect(self.on_square_data_received)
+            self._relay_worker.finished.connect(self._on_relay_worker_finished)
+            self._relay_worker.start()
+        if aihub and self._aihub_fetch_worker is not None and force:
+            self._aihub_refresh_pending = True
+        if aihub and self._aihub_fetch_worker is None:
+            self._aihub_fetch_worker = AIHubFetchWorker(
+                None, self.aihub_client, force=force,
+                model=options(self.cfg).get("reference_model", ""))
+            self._aihub_fetch_worker.configuration_revision = self._aihub_configuration_revision
+            self._aihub_fetch_worker.aihub_ready.connect(self.on_aihub_data_received)
+            self._aihub_fetch_worker.finished.connect(self._on_relay_worker_finished)
+            self._aihub_fetch_worker.start()
 
     def _on_relay_worker_finished(self):
         worker = self.sender()
@@ -1193,38 +1514,278 @@ class FloatingWidget(QWidget):
             return
         if worker is self._relay_worker:
             self._relay_worker = None
+            if self._square_refresh_pending and not self._closing:
+                self._square_refresh_pending = False
+                self.fetch_relay_async(force=True, aihub=False)
+        if worker is self._aihub_fetch_worker:
+            self._aihub_fetch_worker = None
+            if self._aihub_refresh_pending and not self._closing:
+                self._aihub_refresh_pending = False
+                self.aihub_client.cached_data = None
+                self.aihub_client.last_fetch_time = 0
+                self.fetch_relay_async(force=True, square=False)
         worker.deleteLater()
+
+    def _save_aihub_reference_model(self, _index):
+        if self._closing:
+            return
+        current_model = options(self.cfg)["reference_model"]
+        model = self.relay_view.aihub_model_combo.selected_model()
+        saved = self.cfg.get("aihub_automation") or {}
+        if model == current_model and (model or saved.get("reference_model_explicit") is True):
+            return
+        settings = {**saved, "reference_model": model, "reference_model_explicit": True}
+        if not self.cfg.set("aihub_automation", settings):
+            with QSignalBlocker(self.relay_view.aihub_model_combo):
+                self.relay_view.aihub_model_combo.set_model(current_model)
+            QMessageBox.warning(self, "保存失败", self.cfg.last_error or "榜单参考模型未保存，请重试。")
+            return
+        self.aihub_automation.reconfigure()
+
+    def _on_aihub_configuration_changed(self):
+        if self._closing:
+            return
+        self._aihub_configuration_revision += 1
+        self.aihub_client.cached_data = None
+        self.aihub_client.last_fetch_time = 0
+        self._apply_main_stylesheet()
+        self._refresh_border_alert()
+        model = options(self.cfg)["reference_model"]
+        combo = getattr(self.relay_view, "aihub_model_combo", None)
+        if isinstance(combo, QObject):
+            with QSignalBlocker(combo):
+                combo.set_model(model)
+        else:
+            combo.set_model(model)
+        previous = getattr(self.relay_view, "_aihub_data", None)
+        if not isinstance(previous, dict):
+            previous = {}
+        loading = {**previous, "success": False, "refreshing": True,
+                   "requested_reference_model": model or None}
+        if not previous:
+            loading.update({"reference_model": model or None,
+                            "monitored_providers": [], "all_providers": []})
+        self.relay_view.update_aihub_data(loading)
+        self.fetch_relay_async(force=True, square=False)
 
     def on_square_data_received(self, data: Dict[str, Any]):
         """Render Square API data."""
-        self.relay_view.update_square_data(data)
+        # A request already in flight can finish after the filter was saved.
+        if (("selected_groups" in data
+             and data["selected_groups"] != self.square_client.get_selected_groups())
+                or ("selected_models" in data
+                    and data["selected_models"] != self.square_client.get_selected_models())):
+            return
+        self.relay_view.update_square_data({**data, "refreshing": self._square_refresh_pending})
+        scope = self._square_alert_scope()
+        if data.get("ratio_scope") == scope:
+            state = self.cfg.get("square_ratio_history", {}).get(scope, {})
+            observed = track_ratio_changes(state, data["ratio_observations"],
+                                           self.square_client.get_selected_groups(),
+                                           data["ratio_observed_at"])
+            if observed != state and not self._save_square_alert_state(scope, observed):
+                self.relay_view.btn_sq_changes.setToolTip("倍率记录保存失败，下次刷新时重试")
+            else:
+                self.relay_view.btn_sq_changes.setToolTip("查看已关注分组的倍率变动")
+        self._refresh_square_alert()
         if not self.is_mini:
             self._schedule_content_resize()
+
+    def _square_alert_scope(self):
+        return self.square_client.ratio_scope()
+
+    def _save_square_alert_state(self, scope, state):
+        return self.cfg.set("square_ratio_history", {**self.cfg.get("square_ratio_history", {}), scope: state})
+
+    def _set_square_flash(self, phase):
+        for container in (self.expanded_container, self.mini_container):
+            if container.property("square_flash") != phase:
+                container.setProperty("square_flash", phase)
+                container.style().unpolish(container)
+                container.style().polish(container)
+                container.update()
+
+    def _advance_square_flash(self):
+        kind = self._border_alert_kind
+        property_name = "square_flash" if kind == "square" else "aihub_flash"
+        phase = self.expanded_container.property(property_name)
+        self._set_alert_flash(kind, "second" if phase == "first" else "first")
+
+    def _set_alert_flash(self, kind, phase):
+        properties = {"square_flash": phase if kind == "square" else "",
+                      "aihub_alert": kind if kind in ("degradation", "recommendation") else "",
+                      "aihub_flash": phase if kind in ("degradation", "recommendation") else ""}
+        for container in (self.expanded_container, self.mini_container):
+            for name, value in properties.items():
+                container.setProperty(name, value)
+            container.style().unpolish(container)
+            container.style().polish(container)
+            container.update()
+
+    def _refresh_border_alert(self):
+        square_state = self.cfg.get("square_ratio_history", {}).get(self._square_alert_scope(), {})
+        square_events = ([event for event in square_state.get("events", []) if not event.get("confirmed")]
+                         if self.cfg.get("square_alert_enabled", True) else [])
+        controller = getattr(self, "aihub_automation", None)
+        state = controller.alert_state() if controller is not None else {}
+        events = pending_alerts(state)
+        kind = border_alert(state, bool(square_events))
+        self._refresh_alert_reason(controller, events, square_events, kind)
+        if kind != getattr(self, "_border_alert_kind", "") or not kind:
+            self._set_alert_flash(kind, "first" if kind else "")
+        self._border_alert_kind = kind
+        if kind:
+            if not self.square_flash_timer.isActive():
+                self.square_flash_timer.start()
+        else:
+            self.square_flash_timer.stop()
+
+    def _refresh_alert_reason(self, controller, events, square_events, kind):
+        self._header_alert_snapshot = {
+            "aihub_scope": controller.alert_scope() if controller is not None else None,
+            "aihub_ids": {event["id"] for event in events},
+            "square_scope": self._square_alert_scope(),
+            "square_ids": {event["id"] for event in square_events},
+        }
+        names = {}
+        if events:
+            names = controller.store.group_names(scope_for(options(self.cfg), self.cfg.get("aihub_email", "")))
+            names.update(controller.status.get("group_names") or {})
+        def group_name(identity):
+            return names.get(str(identity)) or f"分组 #{identity}"
+
+        summaries, details = [], []
+        for alert_kind, label in (("degradation", "主分组降智"), ("recommendation", "建议切换")):
+            matching = [event for event in events if event["kind"] == alert_kind]
+            for event in matching:
+                groups = group_name(event["group_id"])
+                if alert_kind == "recommendation":
+                    groups += " → " + group_name(event["target_group_id"])
+                stamp = time.strftime("%m-%d %H:%M", time.localtime(event["at"]))
+                details.append(f"{stamp} · {label} · {groups} · {event['message']}")
+            if matching:
+                latest = matching[-1]
+                target = group_name(latest.get("target_group_id", latest["group_id"]))
+                summaries.append(f"{label} · {target}" + (f"（{len(matching)} 条）" if len(matching) > 1 else ""))
+        for event in square_events:
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(event["at"]))
+            details.append(f"{stamp} · Square 倍率变动 · {event['name']} · {event['before']}× → {event['after']}×")
+        if square_events:
+            latest = square_events[-1]
+            summaries.append(f"Square 倍率变动 · {latest['name']} {latest['before']}× → {latest['after']}×"
+                             + (f"（{len(square_events)} 条）" if len(square_events) > 1 else ""))
+        button = self.alert_reason_button
+        action = "点击停止闪烁" if kind else "点击确认提醒"
+        text = "  |  ".join(summaries) + (f" · {action}" if summaries else "")
+        button.setText(text)
+        button.setAccessibleName(text)
+        button.setToolTip("\n".join(details + [action]) if details else "")
+        button.setEnabled(bool(summaries))
+        if button.property("alert_kind") != kind:
+            button.setProperty("alert_kind", kind)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.update()
+
+    def _acknowledge_header_alerts(self):
+        snapshot = self._header_alert_snapshot
+        controller = getattr(self, "aihub_automation", None)
+        saved = True
+        if snapshot["aihub_ids"] and controller is not None:
+            saved = controller.acknowledge_alerts(snapshot["aihub_scope"], snapshot["aihub_ids"])
+        if snapshot["square_ids"]:
+            scope = snapshot["square_scope"]
+            latest = self.cfg.get("square_ratio_history", {}).get(scope, {})
+            saved = self._save_square_alert_state(scope, confirm_changes(latest, snapshot["square_ids"])) and saved
+        self._refresh_square_alert()
+        if not saved:
+            self.alert_reason_button.setText("提醒确认保存失败 · 点击重试")
+            self.alert_reason_button.setToolTip("确认未能保存，提醒仍保留。点击重试。")
+
+    def _refresh_square_alert(self):
+        state = self.cfg.get("square_ratio_history", {}).get(self._square_alert_scope(), {})
+        pending = sum(not event["confirmed"] for event in state.get("events", []))
+        self.relay_view.btn_sq_changes.setText(f"倍率变动 ({pending})" if pending else "倍率记录")
+        self._refresh_border_alert()
+
+    def open_square_changes(self):
+        from decimal import Decimal
+        scope = self._square_alert_scope()
+        state = self.cfg.get("square_ratio_history", {}).get(scope, {})
+        events = state.get("events", [])
+        pending = {event["id"] for event in events if not event["confirmed"]}
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Square 关注分组倍率记录")
+        dialog.resize(580, 320)
+        layout = QVBoxLayout(dialog)
+        lines = []
+        for event in reversed(events):
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event["at"]))
+            before, after = Decimal(event["before"]), Decimal(event["after"])
+            change = f"{(after / before - 1) * 100:+.2f}%" if before else "由零上涨"
+            label = "已确认" if event["confirmed"] else "待确认"
+            lines.append(f"{stamp}  {event['name']}  {before:f}× → {after:f}×  {change}  {label}")
+        details = QPlainTextEdit("\n".join(lines) or "暂无倍率变动", dialog)
+        details.setReadOnly(True)
+        layout.addWidget(details)
+        confirm = QPushButton("确认已查看的变动", dialog)
+        confirm.setEnabled(bool(pending))
+        confirm.clicked.connect(dialog.accept)
+        layout.addWidget(confirm)
+        if dialog.exec_() == QDialog.Accepted:
+            latest = self.cfg.get("square_ratio_history", {}).get(scope, {})
+            if not self._save_square_alert_state(scope, confirm_changes(latest, pending)):
+                QMessageBox.warning(self, "保存失败", self.cfg.last_error)
+            self._refresh_square_alert()
+        dialog.deleteLater()
 
     def on_aihub_data_received(self, data: Dict[str, Any]):
         """Render AIHub data."""
+        if self._closing:
+            return
+        worker = self.sender()
+        if isinstance(worker, AIHubFetchWorker) and (
+                worker is not self._aihub_fetch_worker
+                or worker.configuration_revision != self._aihub_configuration_revision
+                or getattr(worker, "snapshot_scope", None) != self.aihub_client.snapshot_scope_id()):
+            return
+        reference_model = options(self.cfg)["reference_model"]
+        if "reference_model" not in data or (data["reference_model"] or "") != reference_model:
+            return
         # Apply current exclusions even if a worker started before the user's click.
         excluded = set(self.aihub_client.get_excluded_providers())
+        featured = set(self.aihub_client.get_featured_providers())
         visible_data = dict(data)
-        for key in ("monitored_providers", "top_groups"):
+        for key in ("all_providers", "monitored_providers", "top_groups"):
             if key in data:
-                visible_data[key] = [row for row in data[key] or [] if row.get("code") not in excluded]
+                visible_data[key] = [{**row, "featured": row.get("code") in featured}
+                                     for row in data[key] or []
+                                     if key == "all_providers" or row.get("code") not in excluded]
+        visible_data["candidate_pool"] = self.aihub_client.get_candidate_pool()
+        visible_data["candidate_providers"] = [row for row in visible_data.get("monitored_providers", [])
+                                               if visible_data["candidate_pool"] == "displayed" or row["featured"]]
         visible_data["excluded_codes"] = sorted(excluded)
+        if not data.get("success"):
+            previous = getattr(self.relay_view, "_aihub_data", None)
+            if isinstance(previous, dict) and "reference_model" in previous:
+                error = data.get("error") or "AIHub 获取失败"
+                visible_data = {**previous, "success": False, "refreshing": False,
+                                "stale": True, "error": error, "display_error": error,
+                                "requested_reference_model": reference_model}
         self.relay_view.update_aihub_data(visible_data)
-        if data.get("success"):
-            self.aihub_snapshot_updated.emit(data)
+        displayed = getattr(self.relay_view, "_aihub_data", visible_data)
+        if not isinstance(displayed, dict):
+            displayed = visible_data
+        if data.get("success") or displayed.get("stale"):
+            self.aihub_snapshot_updated.emit(displayed)
         if not self.is_mini:
             self._schedule_content_resize()
 
-    def on_aihub_mode_toggled(self, new_mode: bool):
-        """Handle user toggling between AIHub automatic filter mode and manual checked mode."""
-        self.aihub_client.set_auto_mode(new_mode)
-        self.fetch_relay_async(force=True)
-
     def on_aihub_history_filters_changed(self):
         """Apply a history-window exclusion immediately, then recompute monitored rows."""
-        self.on_aihub_data_received(self.aihub_client.cached_data or self.relay_view._aihub_data)
-        self.fetch_relay_async(force=True)
+        self.on_aihub_data_received(self.relay_view._aihub_data)
+        self.relay_view.aihub_status_lbl.setText("正在更新")
+        self.fetch_relay_async(force=True, square=False)
 
     def open_pelican_viewer(self, provider_item_or_images=None, code=""):
         """Open Pelican Test Image Viewer dialog with all historical images loaded dynamically online."""
@@ -1253,7 +1814,7 @@ class FloatingWidget(QWidget):
         try:
             from ui.square_filter_dialog import SquareFilterDialog
             dlg = SquareFilterDialog(self.square_client, parent=self)
-            dlg.filters_changed.connect(lambda: self.fetch_relay_async(force=True))
+            dlg.filters_changed.connect(self._on_square_filters_changed)
             try:
                 dlg.exec_()
             finally:
@@ -1264,6 +1825,23 @@ class FloatingWidget(QWidget):
             import traceback
             traceback.print_exc()
 
+    def _on_square_filters_changed(self):
+        scope = self._square_alert_scope()
+        state = self.cfg.get("square_ratio_history", {}).get(scope, {})
+        if state:
+            filtered = track_ratio_changes(state, {}, self.square_client.get_selected_groups(), time.time())
+            if filtered != state:
+                self._save_square_alert_state(scope, filtered)
+        displayed = dict(self.relay_view._square_data)
+        selected = set(self.square_client.get_selected_groups())
+        models = set(self.square_client.get_selected_models())
+        displayed["monitored_rows"] = [row for row in displayed.get("monitored_rows", [])
+                                       if row.get("group_name") in selected
+                                       and (not models or row.get("focus_model") in models)]
+        displayed["refreshing"] = True
+        self.relay_view.update_square_data(displayed)
+        self.fetch_relay_async(force=True, aihub=False)
+
     def open_aihub_filter_dialog(self):
         """Open AIHub interactive provider filter selection dialog with live stats."""
         try:
@@ -1271,7 +1849,7 @@ class FloatingWidget(QWidget):
             dlg = AIHubFilterDialog(self.aihub_client, parent=self)
             self.aihub_snapshot_updated.connect(dlg.refresh_provider_list)
             self.fetch_relay_async()
-            dlg.filters_changed.connect(lambda: self.fetch_relay_async(force=True))
+            dlg.filters_changed.connect(self.on_aihub_history_filters_changed)
             try:
                 dlg.exec_()
             finally:
@@ -1286,7 +1864,8 @@ class FloatingWidget(QWidget):
         """Open AIHub 24-hour probe and candy timeline visualization dialog."""
         try:
             from ui.history_timeline_dialog import AIHubHistoryDialog
-            dlg = AIHubHistoryDialog(self.aihub_client, initial_code=code, initial_dimension=dimension, parent=self)
+            dlg = AIHubHistoryDialog(self.aihub_client, initial_code=code, initial_dimension=dimension,
+                                     parent=self, automation=self.aihub_automation)
             self.aihub_snapshot_updated.connect(dlg.refresh_history)
             self.fetch_relay_async()
             dlg.filters_changed.connect(self.on_aihub_history_filters_changed)
@@ -1560,8 +2139,11 @@ class FloatingWidget(QWidget):
 
     def snap_to_screen_edge(self):
         """Snap window to edge if within 25px threshold."""
-        screen = QApplication.primaryScreen().availableGeometry()
         geo = self.frameGeometry()
+        display = QApplication.screenAt(geo.center()) or window_screen(self)
+        if display is None:
+            return
+        screen = display.availableGeometry()
         snap_threshold = 25
         
         new_x = geo.x()
@@ -1585,7 +2167,7 @@ class FloatingWidget(QWidget):
     def contextMenuEvent(self, event):
         """Show modern dark right-click menu."""
         menu = QMenu(self)
-        menu.setStyleSheet(get_main_stylesheet(self.widget_scale))
+        menu.setStyleSheet(get_main_stylesheet(self.widget_scale, self.cfg.get("activity_colors")))
         
         act_mode = menu.addAction("💊 切换为迷你胶囊" if not self.is_mini else "📖 展开详细面板")
         act_mode.triggered.connect(self.toggle_mode)
@@ -1617,6 +2199,9 @@ class FloatingWidget(QWidget):
         
         act_refresh = menu.addAction("🔄 立即刷新数据")
         act_refresh.triggered.connect(lambda: self.refresh_all_data(force=True))
+
+        act_aihub = menu.addAction("AIHub 提醒与检测记录…")
+        act_aihub.triggered.connect(self.open_iq_status)
         
         act_settings = menu.addAction("⚙️ 偏好设置...")
         act_settings.triggered.connect(self.open_settings)
@@ -1624,7 +2209,7 @@ class FloatingWidget(QWidget):
         menu.addSeparator()
         
         act_hide = menu.addAction("🗕 隐藏到系统托盘")
-        act_hide.triggered.connect(self.hide)
+        act_hide.triggered.connect(self.hide_to_tray)
         
         act_exit = menu.addAction("✕ 退出程序")
         act_exit.triggered.connect(self.close)
@@ -1640,7 +2225,7 @@ class FloatingWidget(QWidget):
         pos = self.pos()
         self.init_window_flags()
         self.move(pos)
-        self.show()
+        self.ensure_topmost()
 
     def toggle_lock_position(self):
         """Toggle mouse drag locking."""
@@ -1658,8 +2243,126 @@ class FloatingWidget(QWidget):
             self.raise_()
             self.activateWindow()
 
+    def open_iq_status(self, *, show_group_details=False):
+        dialog = AutomationStatusDialog(self.aihub_automation, self)
+        try:
+            if show_group_details:
+                dialog.details_toggle.setChecked(True)
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
+
+    def open_aihub_quality_settings(self):
+        dialog = AutomationSettingsDialog(self.aihub_automation.config, self)
+        dialog.saved.connect(self.aihub_automation.reconfigure)
+        try:
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
+
+    def _refresh_antigravity_async(self):
+        if self._closing or self._antigravity_worker is not None:
+            return
+        worker = AntigravityQuotaWorker(self)
+        self._antigravity_worker = worker
+        worker.quota_ready.connect(self._on_antigravity_quota_ready)
+        worker.finished.connect(self._on_antigravity_worker_finished)
+        worker.start()
+
+    def _on_antigravity_quota_ready(self, result):
+        if self._closing:
+            return
+        self._antigravity_quota_result = result
+        gemini = result.get("gemini") if result.get("success") else None
+        claude_gpt = result.get("claude_gpt") if result.get("success") else None
+        values = [quota_value_markup(pool.get("remaining_percent"))
+                  for pool in (gemini, claude_gpt)
+                  if isinstance(pool, dict) and pool.get("remaining_percent") is not None]
+        if not values:
+            values = [quota_value_markup(None)]
+        separator = '<span style="color:#6B7280; font-weight:400"> · </span>'
+        self.mini_antigravity_quota.setText(separator.join(values))
+        updated_at = result.get("updated_at")
+        updated_text = time.strftime("%m-%d %H:%M", time.localtime(updated_at)) if updated_at else "未知"
+        pool_names = [name for name, pool in (("Gemini", gemini), ("Claude/GPT", claude_gpt))
+                      if isinstance(pool, dict)]
+        pool_description = " · ".join(pool_names) if pool_names else "暂无可用配额"
+        tooltip = f"Antigravity 周配额，{pool_description}<br>数据时间 {updated_text}"
+        if not result.get("success"):
+            tooltip += "<br>" + escape(result.get("error") or "暂无配额数据")
+        if result.get("stale"):
+            tooltip += "<br>本次读取失败，显示本地缓存：" + escape(result.get("error") or "")
+        self.mini_antigravity_icon.setToolTip(tooltip)
+        self.mini_antigravity_quota.setToolTip(tooltip)
+
+        self._update_antigravity_view(self.antigravity_view, result)
+
+    @staticmethod
+    def _compact_quota(pool):
+        if not isinstance(pool, dict) or pool.get("remaining_percent") is None:
+            return "—"
+        return format_quota_value(pool.get("remaining_percent"))
+
+    @staticmethod
+    def _update_antigravity_view(view, result):
+        if not result.get("success"):
+            view.set_unavailable(result.get("error") or "暂无配额数据")
+            return
+        view.update_pools(result.get("gemini"), result.get("claude_gpt"))
+        if result.get("stale"):
+            view.status_label.setText(
+                "显示最近一次成功读取的数据。本次刷新失败：" + str(result.get("error") or "未知错误")
+            )
+            view.status_label.setStyleSheet("color: #F59E0B;")
+            view.status_label.show()
+
+    def _on_antigravity_worker_finished(self):
+        worker = self.sender()
+        if worker is self._antigravity_worker:
+            self._antigravity_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def update_iq_status(self, status):
+        group = str(status.get("main_group") or "")
+        self._mini_main_group = "" if group in ("—", "待读取", "未选择") else group
+        main_color, test_color = iq_role_colors(status)
+        main_state, _ = iq_role_states(status)
+        self._mini_group_color = main_color
+        self._sync_mini_group()
+        tooltip = (
+            f"<b>AIHub 质量检测</b><br><b style='color:{main_color}'>"
+            f"主 Key {escape(str(status.get('main_key_name', '未选择')))} · {escape(group or '待读取')}</b><br>"
+            f"主分组质量 {RESULT_LABELS.get(main_state, RESULT_LABELS['unknown'])[0]}<br>"
+            f"<b style='color:{test_color}'>测试 Key {escape(str(status.get('test_key_name', '未选择')))} · "
+            f"{escape(str(status.get('test_group') or status.get('current_group') or '待读取'))}</b><br>"
+            f"{escape(status.get('message') or '')}"
+        )
+        if hasattr(self, "aihub_automation"):
+            self._refresh_border_alert()
+            events = pending_alerts(self.aihub_automation.alert_state())
+            if events:
+                tooltip += f"<br>待确认 AIHub 提醒 {len(events)} 条，点击查看并确认"
+        if status.get("main_message"):
+            tooltip += "<br>" + escape(status["main_message"])
+        if status.get("last_test"):
+            test = status["last_test"]
+            tooltip += "<br>" + time.strftime("%m-%d %H:%M:%S", time.localtime(test["started"]))
+            tooltip += "<br>" + escape(test.get("detail") or "")
+        if status.get("next_test"):
+            tooltip += "<br>下次检测 " + time.strftime("%H:%M", time.localtime(status["next_test"]))
+        self._mini_group_tooltip = tooltip + "<br>点击查看 AIHub 质量检测详情"
+        group_label = getattr(self, "mini_group_label", None)
+        if group_label is not None:
+            group_label.setToolTip(self._mini_group_tooltip)
+        self.relay_view.update_automation_status(status)
+        self.relay_view.automation_history_button.setToolTip(tooltip + "<br>点击打开 IQ 历史")
+
     def on_settings_applied(self):
         """Reload timers and styles after settings saved."""
+        self.relay_view.set_metric_color_ranges(self.cfg.get("aihub_metric_color_ranges"))
+        self._apply_main_stylesheet()
+        self._refresh_square_alert()
         new_scale = float(self.cfg.get("scale", 1.0))
         if abs(new_scale - self.requested_scale) > 0.001:
             self.set_scale(new_scale)
@@ -1679,30 +2382,49 @@ class FloatingWidget(QWidget):
                 timer.stop()
         
         self.codex_client = CodexUsageClient(self.cfg.get("auth_file_path"))
+        self.aihub_automation.reconfigure_if_changed()
         self.refresh_all_data(force=True)
 
     def closeEvent(self, event):
+        self._exit_requested = True
+        self.shutdown()
+        super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            QTimer.singleShot(0, app.quit)
+
+    def shutdown(self):
         """Clean shutdown of background threads on close."""
+        if self._closing:
+            return
         self._closing = True
+        immediate = getattr(self, "_exit_requested", False)
+        retention = getattr(self, "history_retention", None)
+        if retention is not None:
+            retention.stop(timeout=0 if immediate else 3.5)
+        self.aihub_automation.stop()
         for timer_name in (
             "bt_timer", "codex_timer", "claude_timer", "activity_timer", "relay_timer",
-            "focus_check_timer", "watchdog_timer", "_display_update_timer",
+            "antigravity_quota_timer", "focus_check_timer", "watchdog_timer", "_display_update_timer",
+            "_codex_retry_timer", "square_flash_timer",
         ):
             timer = getattr(self, timer_name, None)
             if timer is not None:
                 timer.stop()
 
         self._watch_screen(None)
+        self._watch_display_window(None, None)
         if getattr(self, "_screen_connected", False):
             app = QApplication.instance()
             app.screenAdded.disconnect(self._schedule_display_update)
             app.screenRemoved.disconnect(self._schedule_display_update)
-            self.windowHandle().screenChanged.disconnect(self._on_screen_changed)
+            app.primaryScreenChanged.disconnect(self._schedule_display_update)
             self._screen_connected = False
 
         workers = [
             (attr_name, getattr(self, attr_name, None))
-            for attr_name in ("_bt_worker", "_codex_worker", "_claude_worker", "_relay_worker", "_activity_worker")
+            for attr_name in ("_bt_worker", "_codex_worker", "_claude_worker", "_relay_worker",
+                              "_aihub_fetch_worker", "_activity_worker", "_antigravity_worker")
         ]
         workers = [(attr_name, worker) for attr_name, worker in workers if worker is not None]
 
@@ -1713,7 +2435,7 @@ class FloatingWidget(QWidget):
             except RuntimeError:
                 pass
 
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + (0 if immediate else 8.0)
         for attr_name, worker in workers:
             try:
                 if worker.isRunning():
@@ -1732,12 +2454,11 @@ class FloatingWidget(QWidget):
 
         if hasattr(self, "server_monitor") and self.server_monitor:
             try:
-                self.server_monitor.stop()
+                self.server_monitor.stop(timeout=0 if immediate else 5.0)
             except Exception:
                 pass
         if hasattr(self, "gpu_monitor") and self.gpu_monitor:
             try:
-                self.gpu_monitor.stop()
+                self.gpu_monitor.stop(timeout=0 if immediate else 5.0)
             except Exception:
                 pass
-        super().closeEvent(event)

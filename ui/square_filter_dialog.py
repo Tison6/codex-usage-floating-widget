@@ -14,35 +14,14 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QCursor
 
 from core.square_client import DEFAULT_SELECTED_GROUPS, DEFAULT_SELECTED_MODELS, DEFAULT_GROUP_MODELS
-from core.aihub_client import DEFAULT_SELECTED_PROVIDERS, is_ds_or_glm_provider, is_default_excluded_provider, is_banned_provider
-from ui.relay_view import DetectionDot, CandyDot, CandyBadge
+from core.aihub_client import DEFAULT_FEATURED_PROVIDERS, is_ds_or_glm_provider, is_banned_provider
+from ui.relay_view import DetectionDot, CandyDot, CandyBadge, DetectionStatusGrid, SuccessRateBarWidget
 from PyQt5.QtCore import QRectF
 from PyQt5.QtGui import QPainter
 
-SCROLL_STYLE = """
-    QScrollArea {
-        background: transparent;
-        border: none;
-    }
-    QScrollBar:vertical {
-        border: none;
-        background: rgba(255, 255, 255, 0.03);
-        width: 5px;
-        margin: 0px;
-        border-radius: 2px;
-    }
-    QScrollBar::handle:vertical {
-        background: rgba(255, 255, 255, 0.2);
-        border-radius: 2px;
-        min-height: 20px;
-    }
-    QScrollBar::handle:vertical:hover {
-        background: rgba(59, 130, 246, 0.5);
-    }
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-        height: 0px;
-    }
-"""
+from ui.styles import SCROLL_AREA_STYLE as SCROLL_STYLE
+from ui.provider_rating import ProviderRatingButton
+from core.aihub_client import effective_multiplier_display
 
 CHECKBOX_STYLE = """
     QCheckBox {
@@ -217,6 +196,10 @@ class SquareFilterDialog(QDialog):
         """)
         btn_save.clicked.connect(self.save_and_apply)
 
+        self.save_message = QLabel()
+        self.save_message.setWordWrap(True)
+        self.save_message.setStyleSheet("color: #F59E0B; font-size: 11px;")
+        layout.addWidget(self.save_message)
         footer.addWidget(btn_preset)
         footer.addStretch()
         footer.addWidget(btn_save)
@@ -340,11 +323,12 @@ class SquareFilterDialog(QDialog):
             r_lay.addWidget(lat_lbl)
 
             # Success rate
-            sr_val = g.get("success_rate", 100.0)
-            sr_lbl = QLabel(f"{sr_val:.1f}%")
+            sr_val = SuccessRateBarWidget.valid_rate(g.get("success_rate")) if g.get("has_success_rate", True) else None
+            sr_lbl = QLabel(f"{sr_val:.1f}%" if sr_val is not None else "—")
             sr_lbl.setFixedWidth(52)
             sr_lbl.setAlignment(Qt.AlignCenter)
-            sr_lbl.setStyleSheet("font-size: 9px; font-weight: 700; color: #10B981;")
+            sr_color = "#10B981" if sr_val is not None else "#64748B"
+            sr_lbl.setStyleSheet(f"font-size: 9px; font-weight: 700; color: {sr_color};")
             r_lay.addWidget(sr_lbl)
 
             c_layout.addWidget(row)
@@ -453,11 +437,18 @@ class SquareFilterDialog(QDialog):
         selected_groups = [name for name, cb in self.group_checkboxes.items() if cb.isChecked()]
         selected_models = [name for name, cb in self.model_checkboxes.items() if cb.isChecked()]
 
-        self.square_client.set_selected_groups(selected_groups)
-        self.square_client.set_selected_models(selected_models)
-
-        # Force re-computation of monitored rows
-        self.square_client.fetch_data(force=True)
+        config = self.square_client.config
+        if config is None or not hasattr(config, "save_config"):
+            self.save_message.setText("配置不可用，无法保存关注分组与模型")
+            return
+        previous_config = config.config.copy()
+        config.set("square_selected_groups", selected_groups, auto_save=False)
+        config.set("square_selected_models", selected_models, auto_save=False)
+        if not config.save_config():
+            config.config = previous_config
+            self.save_message.setText("关注分组与模型未能保存，请检查配置文件后重试")
+            return
+        self.save_message.clear()
         self.filters_changed.emit()
         self.close()
 
@@ -489,7 +480,14 @@ class AIHubFilterDialog(QDialog):
         self.provider_checkboxes: Dict[str, QCheckBox] = {}
         self.provider_exclude_checkboxes: Dict[str, QCheckBox] = {}
         self.provider_row_frames: Dict[str, QFrame] = {}
+        self.provider_status_grids: Dict[str, DetectionStatusGrid] = {}
+        automation = getattr(parent, "aihub_automation", None)
+        self._provider_tests = getattr(automation, "provider_tests", {})
+        if automation is not None and hasattr(automation, "provider_tests_updated"):
+            automation.provider_tests_updated.connect(self.update_provider_tests)
+        self.provider_name_labels: Dict[str, QLabel] = {}
         self.provider_data_map: Dict[str, Dict[str, Any]] = {}
+        self.featured_providers = set(self.aihub_client.get_featured_providers())
         self.excluded_providers = {c for c in (self.aihub_client.get_excluded_providers() or []) if not is_banned_provider(c)}
 
         if not self.aihub_client.cached_data and not hasattr(parent, "aihub_snapshot_updated"):
@@ -498,12 +496,13 @@ class AIHubFilterDialog(QDialog):
             except Exception:
                 pass
 
-        # Determine currently monitored / displayed providers on the main widget page
-        m_list = []
+        # Prefer the displayed snapshot, including an explicitly empty leaderboard.
+        displayed_data = self.aihub_client.cached_data or {}
         if parent and hasattr(parent, "relay_view"):
-            m_list = getattr(parent.relay_view, "_aihub_data", {}).get("monitored_providers") or getattr(parent.relay_view, "_aihub_data", {}).get("top_groups", [])
-        if not m_list:
-            m_list = (self.aihub_client.cached_data or {}).get("monitored_providers") or (self.aihub_client.cached_data or {}).get("top_groups", [])
+            parent_data = getattr(parent.relay_view, "_aihub_data", {})
+            if "monitored_providers" in parent_data or "top_groups" in parent_data:
+                displayed_data = parent_data
+        m_list = displayed_data.get("monitored_providers", displayed_data.get("top_groups", []))
         self.current_page_codes = [p["code"] for p in m_list if p.get("code")]
         self.current_page_set = set(self.current_page_codes)
         self.current_page_rank = {code: idx + 1 for idx, code in enumerate(self.current_page_codes)}
@@ -543,7 +542,7 @@ class AIHubFilterDialog(QDialog):
 
         # 1. Header Bar
         header = QHBoxLayout()
-        title_lbl = QLabel("⚙️ 勾选 AIHub 监控供应商 (实时参数筛选)")
+        title_lbl = QLabel("⚙️ AIHub 精选与供应商筛选")
         title_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #F1F5F9;")
 
         btn_close = QPushButton("✕")
@@ -570,7 +569,7 @@ class AIHubFilterDialog(QDialog):
         header.addWidget(btn_close)
         layout.addLayout(header)
 
-        # 1. Mode Selection Row: [🤖 自动模式 (按阈值动态筛选)] vs [✋ 手动模式 (按勾选项)]
+        # Candidate pool is independent of the visible provider scope.
         mode_frame = QFrame()
         mode_frame.setStyleSheet("""
             QFrame {
@@ -583,51 +582,22 @@ class AIHubFilterDialog(QDialog):
         mode_lay.setContentsMargins(8, 4, 8, 4)
         mode_lay.setSpacing(8)
 
-        lbl_mode_title = QLabel("监控模式:")
+        lbl_mode_title = QLabel("选池")
         lbl_mode_title.setStyleSheet("font-size: 10px; font-weight: 700; color: #E2E8F0;")
         mode_lay.addWidget(lbl_mode_title)
 
-        mode_btn_style = """
-            QPushButton {
-                background: rgba(255, 255, 255, 0.05);
-                color: #94A3B8;
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 10px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background: rgba(255, 255, 255, 0.1);
-                color: #F8FAFC;
-            }
-            QPushButton:checked {
-                background: rgba(16, 185, 129, 0.2);
-                border-color: #10B981;
-                color: #34D399;
-                font-weight: 700;
-            }
-        """
-
-        self.btn_dlg_auto = QPushButton("🤖 自动模式 (按默认阈值每分钟动态更新)")
-        self.btn_dlg_auto.setCheckable(True)
-        self.btn_dlg_auto.setCursor(Qt.PointingHandCursor)
-        self.btn_dlg_auto.setStyleSheet(mode_btn_style)
-
-        self.btn_dlg_manual = QPushButton("✋ 手动模式 (按勾选的供应商)")
-        self.btn_dlg_manual.setCheckable(True)
-        self.btn_dlg_manual.setCursor(Qt.PointingHandCursor)
-        self.btn_dlg_manual.setStyleSheet(mode_btn_style)
-
-        cur_auto = self.aihub_client.get_auto_mode()
-        self.btn_dlg_auto.setChecked(cur_auto)
-        self.btn_dlg_manual.setChecked(not cur_auto)
-
-        self.btn_dlg_auto.clicked.connect(self._on_dlg_auto_clicked)
-        self.btn_dlg_manual.clicked.connect(self._on_dlg_manual_clicked)
-
-        mode_lay.addWidget(self.btn_dlg_auto)
-        mode_lay.addWidget(self.btn_dlg_manual)
+        self.candidate_pool = QComboBox()
+        self.candidate_pool.addItem("当前显示池", "displayed")
+        self.candidate_pool.addItem("精选池", "featured")
+        self.candidate_pool.addItem("前10 + 精选", "top10_featured")
+        config = self.aihub_client.config
+        pool = config.get("aihub_candidate_pool", "featured") if config is not None else "featured"
+        if pool not in ("displayed", "featured", "top10_featured"):
+            pool = "featured"
+        self.candidate_pool.setCurrentIndex(self.candidate_pool.findData(pool))
+        self.candidate_pool.setAccessibleName("AIHub 候选选池")
+        self.candidate_pool.setToolTip("前10 + 精选按当前展示榜顺序取前10个分组，并合并全部精选分组。剔除与执行资格继续生效。")
+        mode_lay.addWidget(self.candidate_pool)
         mode_lay.addStretch()
         layout.addWidget(mode_frame)
 
@@ -656,42 +626,43 @@ class AIHubFilterDialog(QDialog):
         self.search_input.textChanged.connect(self._apply_row_visibility)
         act_row.addWidget(self.search_input)
 
-        curr_cnt = len(self.current_page_codes)
-        cb_text = f"只看当前页面分组 ({curr_cnt})" if curr_cnt > 0 else "只看当前页面分组"
-        self.cb_only_current = QCheckBox(cb_text)
-        self.cb_only_current.setCursor(Qt.PointingHandCursor)
-        self.cb_only_current.setToolTip("勾选后仅显示当前悬浮窗主界面上正在展示的分组/供应商，方便快速定位并勾选剔除")
-        self.cb_only_current.setStyleSheet("""
-            QCheckBox {
+        self.provider_scope = QComboBox()
+        self.provider_scope.addItem("全部", "all")
+        self.provider_scope.addItem("当前", "current")
+        self.provider_scope.addItem("剔除", "excluded")
+        self.provider_scope.addItem("审阅", "reviewed")
+        self.provider_scope.setCursor(Qt.PointingHandCursor)
+        self.provider_scope.setAccessibleName("供应商显示范围")
+        self.provider_scope.setToolTip("全部供应商 / 当前展示页的分组 / 已勾选剔除的供应商 / 有 Codex 审阅的供应商")
+        self.provider_scope.setFixedWidth(72)
+        self.provider_scope.setStyleSheet("""
+            QComboBox {
+                background: #10151E;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                color: #38BDF8;
                 font-size: 10px;
                 font-weight: 700;
-                color: #38BDF8;
-                spacing: 4px;
+                padding: 4px 7px;
             }
-            QCheckBox::indicator {
-                width: 13px;
-                height: 13px;
-                border-radius: 3px;
-                border: 1px solid rgba(56, 189, 248, 0.5);
-                background: rgba(255, 255, 255, 0.04);
-            }
-            QCheckBox::indicator:hover {
+            QComboBox:hover, QComboBox:focus {
                 border-color: #38BDF8;
-                background: rgba(56, 189, 248, 0.15);
             }
-            QCheckBox::indicator:checked {
-                background-color: #0284C7;
-                border-color: #38BDF8;
+            QComboBox QAbstractItemView {
+                background: #1E293B;
+                color: #F8FAFC;
+                selection-background-color: #3B82F6;
             }
         """)
-        self.cb_only_current.stateChanged.connect(self._apply_row_visibility)
-        act_row.addWidget(self.cb_only_current)
+        self.candidate_pool.setStyleSheet(self.provider_scope.styleSheet())
+        self.provider_scope.currentIndexChanged.connect(self._apply_row_visibility)
+        act_row.addWidget(self.provider_scope)
 
-        btn_good = QPushButton("⭐ 推荐预设")
+        btn_good = QPushButton("默认精选")
         btn_good.setFixedHeight(20)
         btn_good.setCursor(Qt.PointingHandCursor)
         btn_good.setStyleSheet("font-size: 10px; color: #34D399; background: transparent; border: none; font-weight: 600;")
-        btn_good.setToolTip("自动勾选推荐监控的优质供应商")
+        btn_good.setToolTip("恢复客户端默认的四个精选供应商")
         btn_good.clicked.connect(self.apply_good_preset)
 
         btn_all = QPushButton("全选")
@@ -874,21 +845,33 @@ class AIHubFilterDialog(QDialog):
         h_row.setContentsMargins(8, 2, 13, 2)
         h_row.setSpacing(6)
 
-        h_sel = QLabel("监听")
+        h_rating = QLabel("评价")
+        h_rating.setFixedWidth(22)
+        h_rating.setAlignment(Qt.AlignCenter)
+        h_rating.setStyleSheet("font-size: 9px; font-weight: 700; color: #64748B;")
+        h_rating.setToolTip("点击色块选择未评价、红、橙或绿。")
+        h_row.addWidget(h_rating)
+
+        h_sel = QLabel("精选")
         h_sel.setFixedWidth(22)
-        h_sel.setStyleSheet("font-size: 9px; font-weight: 700; color: #10B981;")
-        h_sel.setToolTip("勾选监听")
+        h_sel.setStyleSheet("font-size: 9px; font-weight: 700; color: #FBBF24;")
+        h_sel.setToolTip("勾选加入精选池，精选供应商名称显示为金色")
         h_row.addWidget(h_sel)
 
         h_exc = QLabel("剔除")
         h_exc.setFixedWidth(24)
         h_exc.setStyleSheet("font-size: 9px; font-weight: 700; color: #EF4444;")
-        h_exc.setToolTip("勾选剔除后，无论在自动模式还是手动模式下，该供应商均被排除不会被监控")
+        h_exc.setToolTip("剔除的供应商不参与候选选择")
         h_row.addWidget(h_exc)
 
-        h_prov = QLabel("检测 / 糖果 / 供应商代码")
+        h_prov = QLabel("供应商代码")
         h_prov.setStyleSheet("font-size: 9px; font-weight: 700; color: #64748B;")
-        h_prov.setToolTip("AIHub 模型真实性检测:\n🟢 绿色: 模型检测通过\n🟠 橙色: 模型疑似非原生/掺水/存在异常\n⚪ 灰色: 待定/样本不足/未检测\n\nAIHub 糖果题实测:\n🟢 21: 正确 (袋子三种口味糖果问题)\n🔴 29/其他: 错误\n⚪ --: 暂无")
+        h_det = QLabel("检测")
+        h_det.setFixedWidth(24)
+        h_det.setAlignment(Qt.AlignCenter)
+        h_det.setStyleSheet("font-size: 9px; font-weight: 700; color: #64748B;")
+        h_det.setToolTip(DetectionStatusGrid.legend + "\n点击查看质量历史。")
+        h_row.addWidget(h_det)
         h_row.addWidget(h_prov, 1)
 
         for title, w in [("倍率", 40), ("真实倍率", 46), ("缓存率", 44), ("TTFT", 40), ("成功率", 52), ("实测图", 36), ("审阅", 36)]:
@@ -924,7 +907,7 @@ class AIHubFilterDialog(QDialog):
         footer = QHBoxLayout()
         self.count_lbl = QLabel("")
         self.count_lbl.setStyleSheet("font-size: 10px; color: #94A3B8;")
-        self.refresh_provider_list(self.aihub_client.cached_data or {})
+        self.refresh_provider_list(self.aihub_client.cached_data or {}, update_current=False)
         footer.addWidget(self.count_lbl)
         footer.addStretch()
 
@@ -948,17 +931,36 @@ class AIHubFilterDialog(QDialog):
         footer.addWidget(btn_save)
         layout.addLayout(footer)
 
+        self.save_message = QLabel()
+        self.save_message.setWordWrap(True)
+        self.save_message.setStyleSheet("font-size: 10px; color: #EF4444;")
+        layout.addWidget(self.save_message)
+
         root.addWidget(container)
 
-    def refresh_provider_list(self, data):
+    def update_provider_tests(self, records):
+        self._provider_tests = records
+        for code, grid in self.provider_status_grids.items():
+            grid.set_provider(self.provider_data_map[code], records)
+
+    def refresh_provider_list(self, data, update_current=True):
+        displayed = data.get("monitored_providers", data.get("top_groups"))
+        if update_current and displayed is not None:
+            self.current_page_codes = [provider["code"] for provider in displayed if provider.get("code")]
+            self.current_page_set = set(self.current_page_codes)
+            self.current_page_rank = {code: index + 1 for index, code in enumerate(self.current_page_codes)}
+        for provider in data.get("all_providers", []):
+            code = provider.get("code")
+            if code in self.provider_data_map:
+                self.provider_data_map[code] = provider
+                self.provider_status_grids[code].set_provider(provider, self._provider_tests)
         new_providers = [
             p for p in data.get("all_providers", [])
             if p.get("code") not in self.provider_row_frames
             and not is_banned_provider(p.get("code", ""), p)
         ]
         if new_providers:
-            selected = set(self.aihub_client.get_selected_providers() or [])
-            self._add_provider_rows(sorted(new_providers, key=lambda p: p["code"].casefold()), selected)
+            self._add_provider_rows(sorted(new_providers, key=lambda p: p["code"].casefold()), self.featured_providers)
         self._apply_row_visibility()
 
     def _add_provider_rows(self, all_providers, cur_selected):
@@ -984,24 +986,34 @@ class AIHubFilterDialog(QDialog):
 
             is_exc = code in self.excluded_providers
 
-            # Column 1: Select Checkbox (监听)
+            rating = ProviderRatingButton(getattr(self.aihub_client, "config", None), width=16,
+                                          height=16, parent=row, square_size=6)
+            rating.bind(code)
+            rating_cell = QWidget()
+            rating_cell.setFixedWidth(22)
+            rating_layout = QHBoxLayout(rating_cell)
+            rating_layout.setContentsMargins(0, 0, 0, 0)
+            rating_layout.addWidget(rating, 0, Qt.AlignCenter)
+            r_lay.addWidget(rating_cell)
+
+            # Featured membership remains independent of exclusion.
             cb = QCheckBox()
             cb.setFixedWidth(22)
-            cb.setChecked(code in cur_selected and not is_exc)
-            cb.setEnabled(not is_exc)
+            cb.setChecked(code in cur_selected)
             cb.setStyleSheet(CHECKBOX_STYLE)
             cb.setCursor(Qt.PointingHandCursor)
-            cb.setToolTip(f"监听 {code}")
+            cb.setToolTip(f"精选 {code}")
+            cb.setAccessibleName(f"精选 {code}")
             cb.stateChanged.connect(self.update_count_label)
             self.provider_checkboxes[code] = cb
             r_lay.addWidget(cb)
 
-            # Column 2: Exclude Checkbox (剔除)
+            # Exclude Checkbox (剔除)
             cb_exc = QCheckBox()
             cb_exc.setFixedWidth(24)
             cb_exc.setChecked(is_exc)
             cb_exc.setCursor(Qt.PointingHandCursor)
-            cb_exc.setToolTip(f"剔除 {code}：勾选后在自动和手动模式下均排除")
+            cb_exc.setToolTip(f"剔除 {code} 后不参与候选选择")
             cb_exc.setStyleSheet("""
                 QCheckBox {
                     padding-left: 2px;
@@ -1022,34 +1034,19 @@ class AIHubFilterDialog(QDialog):
                     border-color: #EF4444;
                 }
             """)
-            def _make_exc_handler(c_code=code, m_cb=cb):
-                def _handler(state):
-                    if state == Qt.Checked:
-                        m_cb.setChecked(False)
-                        m_cb.setEnabled(False)
-                    else:
-                        m_cb.setEnabled(True)
-                    self.update_count_label()
-                return _handler
+            def on_exclusion_changed(excluded, provider_code=code):
+                self._update_provider_name_color(provider_code)
+                self._apply_row_visibility()
 
-            cb_exc.stateChanged.connect(_make_exc_handler())
+            cb_exc.toggled.connect(on_exclusion_changed)
             self.provider_exclude_checkboxes[code] = cb_exc
             r_lay.addWidget(cb_exc)
-
-            # Detection Dot
-            det_status = p.get("detection_status", "other")
-            det_tip = p.get("detection_tip", "") + "\n💡 点击查看 24h 历史时序图"
-            dot = DetectionDot(det_status, tooltip=det_tip, size=9, parent=row)
-            dot.clicked.connect(lambda _, c=code: self._open_history(c, "dual"))
-            r_lay.addWidget(dot)
-
-            # Candy Dot (通过/未通过状态圆点)
-            candy_status = p.get("candy_status", "none")
-            candy_label = p.get("candy_label", "--")
-            candy_tip = p.get("candy_tip", "糖果题: ⚪ 暂无实测数据") + "\n💡 点击查看 24h 历史时序图"
-            c_badge = CandyDot(candy_status, candy_label, tooltip=candy_tip, size=9, parent=row)
-            c_badge.clicked.connect(lambda _, c=code: self._open_history(c, "dual"))
-            r_lay.addWidget(c_badge)
+            statuses = DetectionStatusGrid(parent=row)
+            statuses.setFixedWidth(24)
+            statuses.set_provider(p, self._provider_tests)
+            statuses.clicked.connect(lambda dimension, c=code: self._open_history(c, dimension))
+            self.provider_status_grids[code] = statuses
+            r_lay.addWidget(statuses)
 
             # Provider Code Label + Gray Description Note
             detail = (p.get("public_detail") or "").strip()
@@ -1061,11 +1058,14 @@ class AIHubFilterDialog(QDialog):
                 rank_badge = f"<span style='font-size: 8.5px; color: #38BDF8; font-weight: 700; background: rgba(56, 189, 248, 0.16); border-radius: 3px; padding: 0 3px; margin-right: 2px;'>[#{r_num}]</span> "
 
             if detail:
-                code_lbl = QLabel(f"{rank_badge}<span style='font-size: 10px; font-weight: 600; color: {'#64748B' if is_exc else '#E2E8F0'};'>{code}</span>{off_tag} <span style='font-size: 8.5px; color: #64748B;'>{detail}</span>")
+                code_lbl = QLabel(f"{rank_badge}<span style='font-size: 10px; font-weight: 600;'>{code}</span>{off_tag} <span style='font-size: 8.5px; color: #64748B;'>{detail}</span>")
             else:
-                code_lbl = QLabel(f"{rank_badge}<span style='font-size: 10px; font-weight: 600; color: {'#64748B' if is_exc else '#E2E8F0'};'>{code}</span>{off_tag}")
+                code_lbl = QLabel(f"{rank_badge}<span style='font-size: 10px; font-weight: 600;'>{code}</span>{off_tag}")
             code_lbl.setCursor(Qt.PointingHandCursor)
-            code_lbl.mousePressEvent = lambda e, m_cb=cb, exc=is_exc: m_cb.setChecked(not m_cb.isChecked()) if not exc else None
+            code_lbl.mousePressEvent = lambda e, featured_checkbox=cb: featured_checkbox.setChecked(not featured_checkbox.isChecked())
+            self.provider_name_labels[code] = code_lbl
+            cb.toggled.connect(lambda checked, provider_code=code: self._on_featured_changed(provider_code, checked))
+            self._update_provider_name_color(code)
             code_lbl.setMinimumWidth(0)
             code_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             code_lbl.setToolTip(f"{code}\n{detail}")
@@ -1074,6 +1074,10 @@ class AIHubFilterDialog(QDialog):
             # Multipliers: Standard/Nominal and Real/Effective
             nom_mult = p.get("multiplier_str", "--")
             eff_mult = p.get("effective_multiplier_str") or "--"
+            values, corrections = effective_multiplier_display(p)
+            correction = corrections.get("1h")
+            if correction:
+                eff_mult = f"{values[0]}x"
 
             nom_lbl = QLabel(nom_mult)
             nom_lbl.setFixedWidth(40)
@@ -1090,9 +1094,14 @@ class AIHubFilterDialog(QDialog):
             r_lay.addWidget(nom_lbl)
 
             mult_lbl = QLabel(eff_mult)
+            if correction:
+                font = mult_lbl.font()
+                font.setUnderline(True)
+                mult_lbl.setFont(font)
             mult_lbl.setFixedWidth(46)
             mult_lbl.setAlignment(Qt.AlignCenter)
-            mult_lbl.setToolTip(f"真实倍率: {eff_mult} (含实际缓存计费折算)\n名义倍率: {nom_mult}")
+            mult_lbl.setToolTip(f"1h 真实倍率：{eff_mult}\n名义倍率：{nom_mult}"
+                                + (f"\n{correction}" if correction else ""))
             mult_lbl.setStyleSheet("""
                 background: rgba(16, 185, 129, 0.18);
                 color: #34D399;
@@ -1190,32 +1199,49 @@ class AIHubFilterDialog(QDialog):
             self.provider_layout.insertWidget(self.provider_layout.count() - 1, row)
 
     def _apply_row_visibility(self):
-        only_current = hasattr(self, "cb_only_current") and self.cb_only_current.isChecked()
+        scope = self.provider_scope.currentData()
         search_text = self.search_input.text().strip().casefold()
         for code, row in self.provider_row_frames.items():
-            matches_page = not only_current or code in self.current_page_set
-            row.setVisible(matches_page and search_text in code.casefold())
+            matches_scope = True
+            if scope == "current":
+                matches_scope = code in self.current_page_set
+            elif scope == "excluded":
+                matches_scope = self.provider_exclude_checkboxes[code].isChecked()
+            elif scope == "reviewed":
+                matches_scope = bool(self.provider_data_map[code].get("has_codex_review"))
+            row.setVisible(matches_scope and search_text in code.casefold())
         self.update_count_label()
 
+    def _on_featured_changed(self, code, checked):
+        if checked:
+            self.featured_providers.add(code)
+        else:
+            self.featured_providers.discard(code)
+        self._update_provider_name_color(code)
+        self.update_count_label()
+
+    def _update_provider_name_color(self, code):
+        label = self.provider_name_labels.get(code)
+        if label is not None:
+            excluded = self.provider_exclude_checkboxes[code].isChecked()
+            color = "#FBBF24" if code in self.featured_providers else "#64748B" if excluded else "#E2E8F0"
+            label.setStyleSheet(f"color: {color};")
+
     def update_count_label(self):
-        checked = sum(1 for cb in self.provider_checkboxes.values() if cb.isChecked())
+        checked = len(self.featured_providers)
         excluded = sum(1 for cb_e in self.provider_exclude_checkboxes.values() if cb_e.isChecked())
         total = len(self.provider_checkboxes)
         shown = sum(1 for row in self.provider_row_frames.values() if not row.isHidden()) if hasattr(self, "provider_row_frames") else total
         if shown < total:
-            self.count_lbl.setText(f"已勾选: {checked}  |  🚫 已剔除: {excluded}  |  当前显示: {shown}/{total} 个供应商")
+            self.count_lbl.setText(f"精选 {checked}  |  🚫 已剔除 {excluded}  |  当前显示 {shown}/{total} 个供应商")
         else:
-            self.count_lbl.setText(f"已勾选: {checked}  |  🚫 已剔除: {excluded}  |  总计: {total} 个供应商")
+            self.count_lbl.setText(f"精选 {checked}  |  🚫 已剔除 {excluded}  |  总计 {total} 个供应商")
 
     def toggle_all(self, checked: bool):
         for code, cb in self.provider_checkboxes.items():
             if hasattr(self, "provider_row_frames") and self.provider_row_frames[code].isHidden():
                 continue
-            cb_e = self.provider_exclude_checkboxes.get(code)
-            if checked and cb_e and cb_e.isChecked():
-                cb.setChecked(False)
-            else:
-                cb.setChecked(checked)
+            cb.setChecked(checked)
         self.update_count_label()
 
     def apply_numeric_filter(self):
@@ -1238,6 +1264,8 @@ class AIHubFilterDialog(QDialog):
         review_mode = self.combo_review.currentText() if hasattr(self, "combo_review") else "全部"
 
         for code, p in self.provider_data_map.items():
+            if self.provider_row_frames[code].isHidden():
+                continue
             cb = self.provider_checkboxes.get(code)
             cb_e = self.provider_exclude_checkboxes.get(code)
             if not cb:
@@ -1307,42 +1335,34 @@ class AIHubFilterDialog(QDialog):
 
         self.update_count_label()
 
-    def _on_dlg_auto_clicked(self):
-        self.btn_dlg_auto.setChecked(True)
-        self.btn_dlg_manual.setChecked(False)
-
-    def _on_dlg_manual_clicked(self):
-        self.btn_dlg_auto.setChecked(False)
-        self.btn_dlg_manual.setChecked(True)
-
     def apply_good_preset(self):
+        self.featured_providers = set(DEFAULT_FEATURED_PROVIDERS)
         for code, cb in self.provider_checkboxes.items():
-            cb_e = self.provider_exclude_checkboxes.get(code)
-            if cb_e and cb_e.isChecked():
-                cb.setChecked(False)
-            elif is_default_excluded_provider(code):
-                cb.setChecked(False)
-                if cb_e:
-                    cb_e.setChecked(True)
-            else:
-                cb.setChecked(code in DEFAULT_SELECTED_PROVIDERS)
+            cb.setChecked(code in self.featured_providers)
+            self._update_provider_name_color(code)
         self.update_count_label()
 
     def save_and_apply(self):
-        # Save mode
-        is_auto = self.btn_dlg_auto.isChecked()
-        self.aihub_client.set_auto_mode(is_auto)
+        excluded_codes = self.excluded_providers.difference(self.provider_exclude_checkboxes)
+        excluded_codes.update(code for code, checkbox in self.provider_exclude_checkboxes.items() if checkbox.isChecked())
+        config = self.aihub_client.config
+        if config is None:
+            self.save_message.setText("配置不可用，无法保存精选与选池设置")
+            return
+        previous_config = config.config.copy()
+        try:
+            config.set("aihub_excluded_providers", sorted(excluded_codes), auto_save=False)
+            config.set("aihub_candidate_pool", self.candidate_pool.currentData(), auto_save=False)
+            # The featured setter commits all three settings and invalidates model caches.
+            if self.aihub_client.set_featured_providers(sorted(self.featured_providers)) is False:
+                raise OSError("Configuration save failed")
+        except Exception:
+            config.config.clear()
+            config.config.update(previous_config)
+            self.save_message.setText("精选与选池设置未能保存，请检查配置文件后重试")
+            return
+        self.save_message.clear()
 
-        # Save excluded providers
-        excluded_codes = [code for code, cb_e in self.provider_exclude_checkboxes.items() if cb_e.isChecked()]
-        self.aihub_client.set_excluded_providers(excluded_codes)
-
-        # Save selected providers (excluding any that are blacklisted)
-        selected_codes = [code for code, cb in self.provider_checkboxes.items() if cb.isChecked() and code not in excluded_codes]
-        self.aihub_client.set_selected_providers(selected_codes)
-
-        # Force re-computation of monitored rows
-        self.aihub_client.fetch_data(force=True)
         self.filters_changed.emit()
         self.close()
 
@@ -1353,7 +1373,10 @@ class AIHubFilterDialog(QDialog):
             snapshot_updated = getattr(self.parent(), "aihub_snapshot_updated", None)
             if snapshot_updated is not None:
                 snapshot_updated.connect(dlg.refresh_history)
-            dlg.exec_()
+            try:
+                dlg.exec_()
+            finally:
+                dlg.deleteLater()
         except Exception as e:
             print("Error opening history dialog:", e)
 

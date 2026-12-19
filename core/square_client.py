@@ -1,16 +1,31 @@
 """
-Square API Relay Client (https://api.squarefaceicon.org).
-Real-time monitors public model pricing, group ratios, descriptions, performance benchmarks, and user balance.
+Square API Relay Client (https://api.sqface.sbs).
+Real-time monitors public model pricing, group ratios, descriptions, performance samples.
 Supports user-defined group and model filtering with full metrics.
 """
 
-import os
+import math
 import re
-import json
 import time
+from threading import RLock
 from typing import Dict, Any, Optional, List, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
+from core.square_alerts import account_scope, observed_ratios, valid_ratio
+from core.site_endpoints import PreferredSiteSession
+
+
+def _metric_number(value, maximum=None):
+    """Keep missing, malformed, and non-finite metrics unknown."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < 0 or (maximum is not None and number > maximum):
+        return None
+    return number
 
 
 def parse_output_price(m: Optional[Dict[str, Any]], group_multiplier: float = 1.0) -> Tuple[str, str]:
@@ -24,27 +39,32 @@ def parse_output_price(m: Optional[Dict[str, Any]], group_multiplier: float = 1.
         return "—", "输出价格未知"
     expr = m.get("billing_expr")
     mode = m.get("billing_mode")
-    price = m.get("model_price")
-    ratio = m.get("model_ratio")
-    comp_ratio = m.get("completion_ratio")
+    price = _metric_number(m.get("model_price"))
+    ratio = _metric_number(m.get("model_ratio"))
+    comp_ratio = _metric_number(m.get("completion_ratio", 1.0))
 
-    mult = float(group_multiplier) if group_multiplier and group_multiplier > 0 else 1.0
+    mult = _metric_number(group_multiplier)
+    if mult is None:
+        return "—", "分组倍率未知，输出价格未知"
 
     # 1. Tiered expression
-    if mode == "tiered_expr" and expr:
+    if mode == "tiered_expr" and isinstance(expr, str):
         tier_matches = re.findall(r'tier\(\s*"([^"]*)"\s*,\s*([^)]+)\)', expr)
         if tier_matches:
             first_tier_label, first_tier_body = tier_matches[0]
             c_match = re.search(r'\bc\s*\*\s*([\d.eE+-]+)', first_tier_body)
             if c_match:
-                base_val = float(c_match.group(1))
-                eff_val = round(base_val * mult, 4)
-                return f"${eff_val:g}", f"实付输出: ${eff_val:g}/1M (基准 ${base_val:g} × 倍率 {mult:g}x, 第1档: {first_tier_label})"
+                base_val = _metric_number(c_match.group(1))
+                if base_val is not None:
+                    eff_val = round(base_val * mult, 4)
+                    return f"${eff_val:g}", f"实付输出: ${eff_val:g}/1M (基准 ${base_val:g} × 倍率 {mult:g}x, 第1档: {first_tier_label})"
         c_match = re.search(r'\bc\s*\*\s*([\d.eE+-]+)', expr)
         if c_match:
-            base_val = float(c_match.group(1))
-            eff_val = round(base_val * mult, 4)
-            return f"${eff_val:g}", f"实付输出: ${eff_val:g}/1M (基准 ${base_val:g} × 倍率 {mult:g}x)"
+            base_val = _metric_number(c_match.group(1))
+            if base_val is not None:
+                eff_val = round(base_val * mult, 4)
+                return f"${eff_val:g}", f"实付输出: ${eff_val:g}/1M (基准 ${base_val:g} × 倍率 {mult:g}x)"
+        return "—", "输出价格未知"
 
     # 2. Per-request pricing
     if price is not None and price > 0:
@@ -53,8 +73,8 @@ def parse_output_price(m: Optional[Dict[str, Any]], group_multiplier: float = 1.
         return f"${eff_val:g}/次", f"按次计费: ${eff_val:g}/次 (基准 ${base_val:g} × 倍率 {mult:g}x)"
 
     # 3. Standard ratio pricing: output = 2.0 * model_ratio * completion_ratio * group_multiplier
-    if ratio is not None:
-        cr = comp_ratio if comp_ratio is not None else 1.0
+    if ratio is not None and comp_ratio is not None:
+        cr = comp_ratio
         base_val = 2.0 * float(ratio) * float(cr)
         eff_val = round(base_val * mult, 4)
         return f"${eff_val:g}", f"实付输出: ${eff_val:g}/1M (折算: $2 × {ratio}x × {cr} × 倍率 {mult:g}x)"
@@ -277,122 +297,140 @@ PERFORMANCE_BENCHMARKS = {
 
 
 class SquareAPIClient:
-    """Client for fetching live Square API groups, pricing, and user usage."""
+    """Client for public Square groups, pricing, and model performance."""
 
-    GROUPS_URL = "https://api.squarefaceicon.org/api/user/groups"
-    PRICING_URL = "https://api.squarefaceicon.org/api/pricing"
-    USAGE_URL = "https://api.squarefaceicon.org/dashboard/billing/usage"
-    PERF_URL = "https://api.squarefaceicon.org/api/perf-metrics"
+    GROUPS_URL = "https://api.sqface.sbs/api/user/groups"
+    PRICING_URL = "https://api.sqface.sbs/api/pricing"
+    PERF_URL = "https://api.sqface.sbs/api/perf-metrics"
 
     def __init__(self, api_key: Optional[str] = None, config=None):
         self.config = config
-        self.api_key = api_key or self._get_key_from_cc_switch()
+        self._account_lock = RLock()
+        self._account_revision = 0
         self.cached_data: Optional[Dict[str, Any]] = None
         self.last_fetch_time: float = 0
-        self.perf_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-
-        self.session = requests.Session()
+        self.perf_cache: Dict[Tuple[str, int], Tuple[float, Dict[str, Any]]] = {}
+        self._public_cache: Dict[str, Tuple[float, Any]] = {}
+        self._perf_errors = {}
+        self.session = PreferredSiteSession("square")
         self.session.trust_env = False
         adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=1)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         self.session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
 
-    def fetch_model_perf(self, model_name: str, hours: int = 24, timeout: int = 5) -> Dict[str, Dict[str, Any]]:
-        """
-        Fetch 24h performance metrics for a specific model (TPS, TTFT, Latency, Success Rate, Series).
-        Follows the exact web Pricing model details Performance tab logic (/pricing/$modelId -> /api/perf-metrics?model=...).
-        """
-        now = time.time()
-        if model_name in self.perf_cache:
-            cached_time, cached_val = self.perf_cache[model_name]
-            if now - cached_time < 60:
-                return cached_val
-
-        resp_data = None
-        # Try direct session first
+    def _request_public_data(self, url, expected_type, timeout, *, params=None, session=None):
+        """Read a public response and release it before parsing continues."""
+        response = (session or self.session).get(url, params=params, timeout=timeout)
         try:
-            r = self.session.get(self.PERF_URL, params={"model": model_name, "hours": hours}, timeout=timeout)
-            if r.status_code == 200:
-                resp_data = r.json()
-        except Exception:
-            pass
+            response.encoding = "utf-8"
+            if response.status_code != 200:
+                raise ValueError("Square public request failed")
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get("success") is False:
+                raise ValueError("Square public response failed")
+            data = payload.get("data")
+            if not isinstance(data, expected_type):
+                raise ValueError("Invalid Square public data")
+            return data
+        finally:
+            response.close()
 
-        # Try fallback with proxy if direct fails
-        if not resp_data or not resp_data.get("success"):
-            try:
-                s_fallback = requests.Session()
-                r = s_fallback.get(self.PERF_URL, params={"model": model_name, "hours": hours}, timeout=timeout)
-                if r.status_code == 200:
-                    resp_data = r.json()
-            except Exception:
-                pass
-
-        if not resp_data or not resp_data.get("success"):
-            if model_name in self.perf_cache:
-                return self.perf_cache[model_name][1]
-            return {}
-
-        groups = resp_data.get("data", {}).get("groups", [])
-        parsed: Dict[str, Dict[str, Any]] = {}
-        for g in groups:
-            g_name = g.get("group")
-            if not g_name:
+    def _read_model_perf(self, model_name, hours, timeout, *, session=None):
+        data = self._request_public_data(
+            self.PERF_URL, dict, timeout, params={"model": model_name, "hours": hours}, session=session,
+        )
+        groups = data.get("groups")
+        if not isinstance(groups, list) or any(not isinstance(group, dict) for group in groups):
+            raise ValueError("Invalid Square performance groups")
+        fetched_at = time.time()
+        parsed = {}
+        for group in groups:
+            name = group.get("group")
+            if not isinstance(name, str) or not name:
                 continue
-            tps_val = float(g.get("avg_tps", 0.0) or 0.0)
-            ttft_val = float(g.get("avg_ttft_ms", 0.0) or 0.0)
-            lat_val = float(g.get("avg_latency_ms", 0.0) or 0.0)
-            sr_val = float(g.get("success_rate", 100.0) or 0.0)
-            series = g.get("series", [])
-            parsed[g_name] = {
-                "tps": format_tps(tps_val),
-                "ttft": format_duration(ttft_val),
-                "latency": format_duration(lat_val),
-                "success_rate": round(sr_val, 1),
+            tps = _metric_number(group.get("avg_tps"))
+            ttft = _metric_number(group.get("avg_ttft_ms"))
+            latency = _metric_number(group.get("avg_latency_ms"))
+            success_rate = _metric_number(group.get("success_rate"), maximum=100)
+            series = []
+            raw_series = group.get("series")
+            for point in raw_series if isinstance(raw_series, list) else []:
+                if isinstance(point, dict):
+                    rate = _metric_number(point.get("success_rate"), maximum=100)
+                    if rate is not None:
+                        series.append({**point, "success_rate": rate})
+            parsed[name] = {
+                "tps": format_tps(tps),
+                "ttft": format_duration(ttft),
+                "latency": format_duration(latency),
+                "success_rate": round(success_rate, 1) if success_rate is not None else None,
+                "has_success_rate": success_rate is not None,
                 "series": series,
-                "bar_count": len(series) if series else 16,
-                "avg_tps": tps_val,
-                "avg_ttft_ms": ttft_val,
-                "avg_latency_ms": lat_val,
+                "bar_count": len(series),
+                "avg_tps": tps,
+                "avg_ttft_ms": ttft,
+                "avg_latency_ms": latency,
+                "perf_available": any(value is not None for value in (tps, ttft, latency, success_rate)) or bool(series),
+                "perf_model": model_name,
+                "perf_hours": hours,
+                "perf_source": self.PERF_URL,
+                "perf_fetched_at": fetched_at,
+                "perf_cached": False,
+                "perf_stale": False,
+                "perf_error": "",
             }
-        self.perf_cache[model_name] = (now, parsed)
         return parsed
 
+    def fetch_model_perf(self, model_name: str, hours: int = 24, timeout: int = 5,
+                         *, expected_revision: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
+        """Return metrics for this exact model and time window, retaining cache age on failure."""
+        now = time.time()
+        cache_key = (model_name, hours)
+        with self._account_lock:
+            revision = self._account_revision
+            if expected_revision is not None and revision != expected_revision:
+                return {}
+            cached = self.perf_cache.get(cache_key)
+            if cached and 0 <= now - cached[0] < 60:
+                self._perf_errors.pop(cache_key, None)
+                return {name: {**metrics, "perf_cached": True} for name, metrics in cached[1].items()}
 
-    def _get_key_from_cc_switch(self) -> Optional[str]:
-        """Try to retrieve Square API key from CC Switch local database."""
-        db_path = os.path.expanduser("~/.cc-switch/cc-switch.db")
-        if not os.path.exists(db_path):
-            return None
         try:
-            import sqlite3
-            conn = sqlite3.connect(db_path)
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT settings_config FROM providers WHERE name LIKE '%Square%' OR url LIKE '%square%'"
-            )
-            rows = cursor.fetchall()
-            conn.close()
-            for (settings_raw,) in rows:
-                if not settings_raw:
-                    continue
-                try:
-                    cfg = json.loads(settings_raw)
-                    auth = cfg.get("auth", {})
-                    key = auth.get("OPENAI_API_KEY") or auth.get("api_key")
-                    if key:
-                        return key
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        return None
+            parsed = self._read_model_perf(model_name, hours, timeout)
+        except (requests.RequestException, ValueError, TypeError):
+            fallback = PreferredSiteSession("square")
+            try:
+                parsed = self._read_model_perf(model_name, hours, timeout, session=fallback)
+            except (requests.RequestException, ValueError, TypeError):
+                with self._account_lock:
+                    cached = self.perf_cache.get(cache_key) if revision == self._account_revision else None
+                    if revision == self._account_revision:
+                        self._perf_errors[cache_key] = "Square 性能更新失败"
+                return {
+                    name: {**metrics, "perf_cached": True, "perf_stale": True,
+                           "perf_error": "Square 性能更新失败，保留上次样本"}
+                    for name, metrics in (cached[1] if cached else {}).items()
+                }
+            finally:
+                fallback.close()
+
+        fetched_at = time.time()
+        with self._account_lock:
+            if revision == self._account_revision:
+                self.perf_cache[cache_key] = (fetched_at, parsed)
+                self._perf_errors.pop(cache_key, None)
+        return parsed
+
+    def ratio_scope(self):
+        # Stable identity across the primary and fallback public mirrors.
+        return account_scope("https://api.sqface.sbs/api/user/groups", "public")
 
     def get_selected_groups(self) -> List[str]:
         """Get list of user-selected group names."""
         if self.config:
             sel = self.config.get("square_selected_groups")
-            if sel and isinstance(sel, list):
+            if isinstance(sel, list):
                 return sel
         return list(DEFAULT_SELECTED_GROUPS)
 
@@ -405,7 +443,7 @@ class SquareAPIClient:
         """Get list of user-selected model names."""
         if self.config:
             sel = self.config.get("square_selected_models")
-            if sel and isinstance(sel, list):
+            if isinstance(sel, list):
                 return sel
         return list(DEFAULT_SELECTED_MODELS)
 
@@ -428,236 +466,212 @@ class SquareAPIClient:
             self.config.set("square_group_models", mapping)
 
     def fetch_data(self, force: bool = False, timeout: int = 5) -> Dict[str, Any]:
-        """
-        Fetch real-time public groups, models, and user balance from Square API.
-        Computes dynamic mapping between selected groups and selected models with performance metrics.
-        """
+        """Fetch public data without borrowing metrics across models or concealing failed sources."""
         now = time.time()
-        if not force and self.cached_data and (now - self.last_fetch_time < 30):
-            return self.cached_data
-
-        # 1. Fetch live groups
-        raw_groups: Dict[str, Any] = {}
-        try:
-            r_g = self.session.get(self.GROUPS_URL, timeout=timeout)
-            r_g.encoding = "utf-8"
-            if r_g.status_code == 200:
-                raw_groups = r_g.json().get("data", {})
-        except Exception:
-            pass
-
-        # 2. Fetch live models and pricing
-        raw_models: List[Dict[str, Any]] = []
-        try:
-            r_p = self.session.get(self.PRICING_URL, timeout=timeout)
-            r_p.encoding = "utf-8"
-            if r_p.status_code == 200:
-                raw_models = r_p.json().get("data", [])
-        except Exception:
-            pass
-
-        # 3. Fetch user balance if API key present
-        balance_info = {"has_key": False, "total_usage": None}
-        if not self.api_key:
-            self.api_key = self._get_key_from_cc_switch()
-        if self.api_key:
-            balance_info["has_key"] = True
-            try:
-                auth_headers = {
-                    "Authorization": f"Bearer {self.api_key}",
-                }
-                usage_resp = self.session.get(self.USAGE_URL, headers=auth_headers, timeout=timeout)
-                if usage_resp.status_code == 200:
-                    u_data = usage_resp.json()
-                    balance_info["total_usage"] = u_data.get("total_usage", 0.0)
-            except Exception:
-                pass
-
-        if not raw_groups and not raw_models:
-            if self.cached_data:
-                return self.cached_data
-            return {
-                "success": False,
-                "error": "连接 Square API 失败，请检查网络",
-                "monitored_rows": [],
-                "all_groups": [],
-                "all_models": [],
-            }
-
-        # 4. Determine user selections and mapping
-        selected_group_names = self.get_selected_groups()
-        selected_model_names = self.get_selected_models()
-        group_models_mapping = self.get_group_models_mapping()
-
-        # 5. Fetch live 24h performance metrics for monitored/mapped models from /api/perf-metrics
-        needed_models = (
-            set(selected_model_names)
-            | set(group_models_mapping.values())
-            | set(DEFAULT_GROUP_MODELS.values())
-            | {"gpt-6-astra", "gpt-6.1-sol", "deepseek-v4.1-flash", "claude-opus-5-5", "gpt-5.5"}
+        with self._account_lock:
+            revision = self._account_revision
+            cached_data = self.cached_data
+            last_fetch_time = self.last_fetch_time
+            public_cache = dict(self._public_cache)
+        perf_expired = any(
+            row.get("perf_available") and not 0 <= now - (row.get("perf_fetched_at") or 0) < 60
+            for row in (cached_data or {}).get("monitored_rows", [])
         )
-        needed_models.discard(None)
-        needed_models.discard("")
+        if not force and cached_data and 0 <= now - last_fetch_time < 30 and not perf_expired:
+            return dict(cached_data)
 
-        model_perf_map: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        sources = {}
+        public_data = {}
+        fresh_public = {}
+        errors = []
+        for name, url, expected_type, label in (
+            ("groups", self.GROUPS_URL, dict, "分组"),
+            ("pricing", self.PRICING_URL, list, "定价"),
+        ):
+            try:
+                payload = self._request_public_data(url, expected_type, timeout)
+                if name == "groups":
+                    valid = all(isinstance(key, str) and key and isinstance(value, dict)
+                                for key, value in payload.items())
+                else:
+                    valid = all(isinstance(model, dict) and isinstance(model.get("model_name"), str)
+                                and model["model_name"]
+                                and (model.get("enable_groups") is None or (
+                                    isinstance(model["enable_groups"], list)
+                                    and all(isinstance(group, str) and group for group in model["enable_groups"])
+                                )) for model in payload)
+                if not valid:
+                    raise ValueError("Invalid Square catalog")
+                fetched_at = time.time()
+                public_data[name] = payload
+                fresh_public[name] = (fetched_at, payload)
+                sources[name] = {"source": url, "success": True, "fetched_at": fetched_at,
+                                 "stale": False, "error": ""}
+            except (requests.RequestException, ValueError, TypeError):
+                previous = public_cache.get(name)
+                public_data[name] = previous[1] if previous else expected_type()
+                message = f"Square {label}更新失败"
+                errors.append(message)
+                sources[name] = {"source": url, "success": False,
+                                 "fetched_at": previous[0] if previous else None,
+                                 "stale": previous is not None, "error": message}
+
+        raw_groups = public_data["groups"]
+        raw_models = public_data["pricing"]
+        models_by_name = {model["model_name"]: model for model in raw_models}
+        selected_groups = self.get_selected_groups()
+        selected_models = self.get_selected_models()
+        group_models_mapping = self.get_group_models_mapping()
+        targets_by_group = {}
+        needed_models = set()
+        for name in selected_groups:
+            if name not in raw_groups:
+                errors.append(f"Square 关注分组暂无数据：{name}")
+                continue
+            targets = selected_models or [
+                group_models_mapping.get(name) or DEFAULT_GROUP_MODELS.get(name, "gpt-6-astra")
+            ]
+            targets_by_group[name] = targets
+            for model_name in targets:
+                model = models_by_name.get(model_name)
+                if model and name in (model.get("enable_groups") or []):
+                    needed_models.add(model_name)
+
+        model_perf_map = {}
         if needed_models:
             with ThreadPoolExecutor(max_workers=min(len(needed_models), 6)) as executor:
-                future_to_m = {executor.submit(self.fetch_model_perf, m): m for m in needed_models}
-                for fut in as_completed(future_to_m):
-                    m_name = future_to_m[fut]
+                futures = {executor.submit(self.fetch_model_perf, model, timeout=timeout,
+                                           expected_revision=revision): model
+                           for model in needed_models}
+                for future in as_completed(futures):
+                    model = futures[future]
                     try:
-                        model_perf_map[m_name] = fut.result()
+                        model_perf_map[model] = future.result()
                     except Exception:
-                        model_perf_map[m_name] = {}
+                        model_perf_map[model] = {}
+                        errors.append(f"Square {model}：性能更新失败")
 
-        def get_group_bench(g_name: str, target_model: Optional[str] = None) -> Dict[str, Any]:
-            # Try target model first if specified
-            if target_model and target_model in model_perf_map:
-                if g_name in model_perf_map[target_model]:
-                    return model_perf_map[target_model][g_name]
-            # Try mapped model
-            mapped_m = group_models_mapping.get(g_name) or DEFAULT_GROUP_MODELS.get(g_name)
-            if mapped_m and mapped_m in model_perf_map:
-                if g_name in model_perf_map[mapped_m]:
-                    return model_perf_map[mapped_m][g_name]
-            # Try any other fetched model that has data for this group
-            for m_perf in model_perf_map.values():
-                if g_name in m_perf:
-                    return m_perf[g_name]
-            # Fallback to static baseline benchmarks
-            return PERFORMANCE_BENCHMARKS.get(g_name, {})
+        with self._account_lock:
+            perf_errors = {model: self._perf_errors.get((model, 24), "") for model in needed_models}
+        errors.extend(f"Square {model}：{error}" for model, error in perf_errors.items() if error)
 
-        # 6. Prepare all available groups and models for selection dialog
+        def group_bench(name, model_name):
+            metrics = model_perf_map.get(model_name, {}).get(name)
+            if metrics:
+                return dict(metrics)
+            return {
+                "tps": "—", "ttft": "—", "latency": "—", "success_rate": None,
+                "has_success_rate": False, "series": [], "bar_count": 0,
+                "perf_available": False, "perf_model": model_name, "perf_hours": 24,
+                "perf_source": self.PERF_URL, "perf_fetched_at": None,
+                "perf_cached": False, "perf_stale": False,
+                "perf_error": perf_errors.get(model_name) or "该模型暂无当前分组性能样本",
+                "perf_failed": bool(perf_errors.get(model_name)),
+            }
+
         all_groups = []
-        for g_name, g_info in raw_groups.items():
-            ratio = float(g_info.get("ratio", 1.0))
-            static_def = PERFORMANCE_BENCHMARKS.get(g_name, {})
-            live_bench = get_group_bench(g_name)
-            short_name = static_def.get("short_name", g_name[:6])
-            color = static_def.get("color") or ("#10B981" if ratio < 0.2 else ("#38BDF8" if ratio < 0.4 else "#F59E0B"))
-
+        for name, info in raw_groups.items():
+            verified = valid_ratio(info.get("ratio"))
+            ratio = float(verified) if verified is not None else None
+            style = PERFORMANCE_BENCHMARKS.get(name, {})
+            target_model = (targets_by_group.get(name) or [
+                group_models_mapping.get(name) or DEFAULT_GROUP_MODELS.get(name, "gpt-6-astra")
+            ])[0]
+            color = style.get("color") or (
+                "#94A3B8" if ratio is None else
+                "#10B981" if ratio < 0.2 else "#38BDF8" if ratio < 0.4 else "#F59E0B"
+            )
             all_groups.append({
-                "name": g_name,
-                "short_name": short_name,
-                "color": color,
-                "ratio": ratio,
-                "ratio_str": f"{ratio:.2f}x",
-                "desc": g_info.get("desc", ""),
-                "tps": live_bench.get("tps") or static_def.get("tps", "32.0 t/s"),
-                "ttft": live_bench.get("ttft") or static_def.get("ttft", "5.00s"),
-                "latency": live_bench.get("latency") or static_def.get("latency", "18.00s"),
-                "success_rate": live_bench.get("success_rate") if live_bench.get("success_rate") is not None else static_def.get("success_rate", 100.0),
-                "series": live_bench.get("series", []),
-                "bar_count": live_bench.get("bar_count", static_def.get("bar_count", 16)),
+                "name": name, "short_name": style.get("short_name", name[:6]), "color": color,
+                "ratio": ratio, "ratio_str": f"{ratio:.2f}x" if ratio is not None else "—",
+                "desc": info.get("desc", ""), **group_bench(name, target_model),
             })
-        # Sort groups: lower ratio first
-        all_groups.sort(key=lambda x: x["ratio"])
+        all_groups.sort(key=lambda group: (group["ratio"] is None, group["ratio"] or 0))
+        groups_by_name = {group["name"]: group for group in all_groups}
+        all_models = sorted(({
+            "name": name, "display_name": MODEL_DISPLAY_NAMES.get(name, name),
+            "enable_groups": model.get("enable_groups") or [],
+            "model_ratio": _metric_number(model.get("model_ratio")),
+        } for name, model in models_by_name.items()), key=lambda model: model["name"])
 
-        all_models = []
-        for m in raw_models:
-            m_name = m.get("model_name", "")
-            all_models.append({
-                "name": m_name,
-                "display_name": MODEL_DISPLAY_NAMES.get(m_name, m_name),
-                "enable_groups": m.get("enable_groups", []),
-                "model_ratio": float(m.get("model_ratio", 1.0)),
-            })
-        all_models.sort(key=lambda x: x["name"])
-
-        # 7. Build dynamic monitored rows based on user's active selections
         monitored_rows = []
-        for g_name in selected_group_names:
-            g_info = raw_groups.get(g_name)
-            if not g_info:
+        for name in selected_groups:
+            group = groups_by_name.get(name)
+            if group is None:
                 continue
-
-            ratio = float(g_info.get("ratio", 1.0))
-            desc = g_info.get("desc", "")
-            static_def = PERFORMANCE_BENCHMARKS.get(g_name, {})
-            short_name = static_def.get("short_name", g_name[:6])
-            color = static_def.get("color") or ("#10B981" if ratio < 0.2 else ("#38BDF8" if ratio < 0.4 else "#F59E0B"))
-
-            # Find matching models that user checked AND that belong to this group (in user's checked order)
-            matching_models = []
-            for m_name in selected_model_names:
-                m = next((item for item in raw_models if item.get("model_name") == m_name), None)
-                if m:
-                    enable_groups = m.get("enable_groups", [])
-                    if g_name in enable_groups:
-                        m_ratio = float(m.get("model_ratio", 1.0))
-                        effective_ratio = ratio * m_ratio
-                        disp_name = MODEL_DISPLAY_NAMES.get(m_name, m_name)
-                        out_price_disp, out_price_tip = parse_output_price(m, group_multiplier=ratio)
-                        matching_models.append({
-                            "name": m_name,
-                            "display_name": disp_name,
-                            "model_ratio": m_ratio,
-                            "effective_ratio": effective_ratio,
-                            "output_price": out_price_disp,
-                            "output_price_tip": out_price_tip,
-                            "breakdown": f"{disp_name} (官网倍率 {m_ratio}x × 分组 {ratio}x = 综合 {effective_ratio:.3f}x)",
-                        })
-
-            # If user checked models that belong to this group, generate a row for EACH checked model!
-            if matching_models:
-                models_to_render = matching_models
-            else:
-                target_model_code = group_models_mapping.get(g_name) or DEFAULT_GROUP_MODELS.get(g_name, "gpt-6-astra")
-                disp_name = MODEL_DISPLAY_NAMES.get(target_model_code, target_model_code)
-                target_raw = next((item for item in raw_models if item.get("model_name") == target_model_code), None)
-                out_price_disp, out_price_tip = parse_output_price(target_raw, group_multiplier=ratio)
-                models_to_render = [{
-                    "name": target_model_code,
-                    "display_name": disp_name,
-                    "model_ratio": 1.0,
-                    "effective_ratio": ratio,
-                    "output_price": out_price_disp,
-                    "output_price_tip": out_price_tip,
-                    "breakdown": f"{disp_name} (综合 {ratio:.2f}x)",
-                }]
-
-            for model_obj in models_to_render:
-                m_code = model_obj["name"]
-                m_disp = model_obj["display_name"]
-                live_bench = get_group_bench(g_name, target_model=m_code)
-
+            ratio = group["ratio"]
+            row_models = []
+            for model_name in targets_by_group[name]:
+                raw_model = models_by_name.get(model_name)
+                available = bool(raw_model and name in (raw_model.get("enable_groups") or []))
+                if not available:
+                    continue
+                model_ratio = _metric_number(raw_model.get("model_ratio"))
+                effective_ratio = _metric_number(ratio * model_ratio) if ratio is not None and model_ratio is not None else None
+                output_price, output_tip = parse_output_price(raw_model, ratio)
+                display_name = MODEL_DISPLAY_NAMES.get(model_name, model_name)
+                if ratio is None or model_ratio is None:
+                    model_error = "分组或模型倍率未知"
+                else:
+                    model_error = ""
+                if model_error:
+                    errors.append(f"Square {name} / {model_name}：{model_error}")
+                row_models.append({
+                    "name": model_name, "display_name": display_name,
+                    "model_available": available, "model_error": model_error,
+                    "model_ratio": model_ratio, "effective_ratio": effective_ratio,
+                    "output_price": output_price, "output_price_tip": output_tip,
+                    "breakdown": (
+                        f"{display_name} (官网倍率 {model_ratio:g}x × 分组 {ratio:g}x = 综合 {effective_ratio:.3f}x)"
+                        if effective_ratio is not None else f"{display_name}（倍率未知）"
+                    ),
+                })
+            for model in row_models:
+                bench = group_bench(name, model["name"])
+                if bench.get("perf_stale"):
+                    errors.append(f"Square {name} / {model['name']}：{bench.get('perf_error') or '性能数据不可用'}")
                 monitored_rows.append({
-                    "group_name": g_name,
-                    "short_name": short_name,
-                    "color": color,
-                    "ratio": ratio,
-                    "ratio_str": f"{ratio:.2f}x",
-                    "desc": desc,
-                    "tps": live_bench.get("tps") or static_def.get("tps", "32.0 t/s"),
-                    "ttft": live_bench.get("ttft") or static_def.get("ttft", "5.00s"),
-                    "latency": live_bench.get("latency") or static_def.get("latency", "18.00s"),
-                    "success_rate": live_bench.get("success_rate") if live_bench.get("success_rate") is not None else static_def.get("success_rate", 100.0),
-                    "series": live_bench.get("series", []),
-                    "bar_count": live_bench.get("bar_count", static_def.get("bar_count", 16)),
-                    "focus_model": m_code,
-                    "focus_model_display": m_disp,
-                    "effective_ratio": model_obj["effective_ratio"],
-                    "effective_ratio_str": f"{model_obj['effective_ratio']:.2f}x",
-                    "output_price": model_obj.get("output_price", "—"),
-                    "output_price_tip": model_obj.get("output_price_tip", ""),
-                    "breakdown": model_obj.get("breakdown", ""),
-                    "models": matching_models,
-                    "models_str": ", ".join([m["display_name"] for m in matching_models]) if matching_models else "（无勾选模型）",
+                    **group, **bench, "group_name": name,
+                    "focus_model": model["name"], "focus_model_display": model["display_name"],
+                    "model_available": model["model_available"], "model_error": model["model_error"],
+                    "effective_ratio": model["effective_ratio"],
+                    "effective_ratio_str": f"{model['effective_ratio']:.2f}x" if model["effective_ratio"] is not None else "—",
+                    "output_price": model["output_price"], "output_price_tip": model["output_price_tip"],
+                    "price_source": self.PRICING_URL,
+                    "price_fetched_at": sources["pricing"]["fetched_at"],
+                    "price_stale": sources["pricing"]["stale"] or sources["groups"]["stale"],
+                    "breakdown": model["breakdown"], "models": row_models,
+                    "models_str": ", ".join(item["display_name"] for item in row_models),
                 })
 
+        errors = list(dict.fromkeys(errors))
+        success = not errors
+        fetched_at = time.time()
         result = {
-            "success": True,
-            "updated_at": time.strftime("%H:%M:%S", time.localtime(now)),
-            "balance": balance_info,
+            "success": success,
+            "partial": bool(errors and (all_groups or all_models)),
+            "stale": any(source["stale"] for source in sources.values())
+                     or any(row.get("perf_stale") for row in monitored_rows),
+            "error": " · ".join(errors),
+            "sources": sources,
+            "updated_at": time.strftime("%H:%M:%S", time.localtime(fetched_at)) if success
+                          else (cached_data or {}).get("updated_at", ""),
+            "fetched_at": fetched_at,
             "monitored_rows": monitored_rows,
             "all_groups": all_groups,
             "all_models": all_models,
-            "selected_groups": selected_group_names,
-            "selected_models": selected_model_names,
-            "group_models_mapping": self.get_group_models_mapping(),
+            "selected_groups": selected_groups,
+            "selected_models": selected_models,
+            "group_models_mapping": group_models_mapping,
         }
-
-        self.cached_data = result
-        self.last_fetch_time = now
-        return result
+        with self._account_lock:
+            if revision == self._account_revision:
+                self._public_cache.update(fresh_public)
+                self.cached_data = result
+                self.last_fetch_time = fetched_at
+                if sources["groups"]["success"]:
+                    result = {**result, "ratio_observations": observed_ratios(raw_groups),
+                              "ratio_scope": self.ratio_scope(),
+                              "ratio_observed_at": sources["groups"]["fetched_at"]}
+            return result
 

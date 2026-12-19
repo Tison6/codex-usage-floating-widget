@@ -4,43 +4,125 @@ Ultra-light, non-intrusive desktop floating widget theme.
 Supports dynamic proportional font-size scaling based on UI scale factor.
 """
 
-def get_main_stylesheet(scale: float = 1.0) -> str:
+from core.activity_colors import activity_colors
+from core.aihub_alerts import colors_for
+from core.square_alerts import alert_colors
+
+
+SCROLLBAR_STYLE = """
+QScrollBar:vertical {
+    border: none;
+    background: rgba(255, 255, 255, 0.05);
+    width: 9px;
+    margin: 0px;
+    border-radius: 4px;
+}
+QScrollBar:horizontal {
+    border: none;
+    background: rgba(255, 255, 255, 0.05);
+    height: 9px;
+    margin: 0px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+    background: rgba(255, 255, 255, 0.28);
+    border-radius: 4px;
+    min-height: 24px;
+    min-width: 24px;
+}
+QScrollBar::handle:hover {
+    background: rgba(56, 189, 248, 0.75);
+}
+QScrollBar::handle:pressed {
+    background: rgba(56, 189, 248, 0.95);
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px;
+    height: 0px;
+    border: none;
+    background: transparent;
+}
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: transparent;
+}
+QScrollBar::up-arrow, QScrollBar::down-arrow,
+QScrollBar::left-arrow, QScrollBar::right-arrow {
+    width: 0px;
+    height: 0px;
+    background: transparent;
+}
+"""
+
+SCROLL_AREA_STYLE = """
+QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {
+    background: transparent;
+    border: none;
+}
+""" + SCROLLBAR_STYLE
+
+def get_main_stylesheet(scale: float = 1.0, colors=None, square_colors=None, aihub_settings=None) -> str:
     """Return dark theme QSS stylesheet scaled by the given factor."""
     s = max(0.5, float(scale))
+    colors = activity_colors(colors)
+    yellow, blue = alert_colors(square_colors)
+    degradation = colors_for(aihub_settings or {}, "degradation")
+    recommendation = colors_for(aihub_settings or {}, "recommendation")
     
     def px(base: int, min_val: int = 6) -> int:
         return max(min_val, int(round(base * s + 1e-5)))
 
-    return f"""
+    return SCROLLBAR_STYLE + f"""
 /* Global Widget background */
 QWidget#MainWidget {{
     background-color: rgba(16, 20, 30, 0.94);
-    border: 3px solid rgb(22, 163, 74);
+    border: 3px solid {colors['idle']};
     border-radius: {px(12, 8)}px;
 }}
 QWidget#MainWidget[activity_state="claude"] {{
-    border-color: rgba(217, 119, 87, 0.95);
+    border-color: {colors['claude']};
 }}
 QWidget#MainWidget[activity_state="codex"] {{
-    border-color: rgb(37, 99, 235);
+    border-color: {colors['codex']};
 }}
 QWidget#MainWidget[activity_state="both"] {{
-    border-color: rgba(239, 68, 68, 0.95);
+    border-color: {colors['both']};
 }}
 
 QWidget#MiniWidget {{
     background-color: rgba(16, 20, 30, 0.92);
-    border: 3px solid rgb(22, 163, 74);
+    border: 3px solid {colors['idle']};
     border-radius: {px(11, 7)}px;
 }}
 QWidget#MiniWidget[activity_state="claude"] {{
-    border-color: rgba(217, 119, 87, 0.95);
+    border-color: {colors['claude']};
 }}
 QWidget#MiniWidget[activity_state="codex"] {{
-    border-color: rgb(37, 99, 235);
+    border-color: {colors['codex']};
 }}
 QWidget#MiniWidget[activity_state="both"] {{
-    border-color: rgba(239, 68, 68, 0.95);
+    border-color: {colors['both']};
+}}
+QWidget#MainWidget[square_flash="first"], QWidget#MiniWidget[square_flash="first"] {{
+    border-color: {yellow};
+}}
+QWidget#MainWidget[square_flash="second"], QWidget#MiniWidget[square_flash="second"] {{
+    border-color: {blue};
+}}
+QWidget#MainWidget[aihub_alert="recommendation"][aihub_flash="first"],
+QWidget#MiniWidget[aihub_alert="recommendation"][aihub_flash="first"] {{
+    border-color: {recommendation[0]};
+}}
+QWidget#MainWidget[aihub_alert="recommendation"][aihub_flash="second"],
+QWidget#MiniWidget[aihub_alert="recommendation"][aihub_flash="second"] {{
+    border-color: {recommendation[1]};
+}}
+QWidget#MainWidget[aihub_alert="degradation"][aihub_flash="first"],
+QWidget#MiniWidget[aihub_alert="degradation"][aihub_flash="first"] {{
+    border-color: {degradation[0]};
+}}
+QWidget#MainWidget[aihub_alert="degradation"][aihub_flash="second"],
+QWidget#MiniWidget[aihub_alert="degradation"][aihub_flash="second"] {{
+    border-color: {degradation[1]};
 }}
 
 /* Card Sections */
@@ -112,6 +194,25 @@ QLabel.BadgeCredits {{
 }}
 
 /* Icon Buttons */
+QPushButton#AlertReason {{
+    background: transparent;
+    border: none;
+    padding: 0px 4px;
+    font-size: {px(11, 7)}px;
+    font-weight: 700;
+    color: #FACC15;
+}}
+QPushButton#AlertReason[alert_kind="degradation"] {{
+    color: #FB7185;
+}}
+QPushButton#AlertReason[alert_kind="recommendation"] {{
+    color: #38BDF8;
+}}
+QPushButton#AlertReason:hover {{
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 3px;
+}}
+
 QPushButton.IconButton {{
     background-color: transparent;
     border: none;

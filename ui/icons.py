@@ -54,6 +54,17 @@ def get_claude_pixmap(size: int = 13) -> QPixmap:
     return get_svg_pixmap(CLAUDE_SVG, size, size)
 
 
+def get_antigravity_pixmap(size: int = 13) -> QPixmap:
+    """Load the Antigravity mark as a high-DPI transparent pixmap."""
+    asset = Path(__file__).parent / "assets" / "antigravity.png"
+    pixmap = QPixmap(str(asset))
+    if pixmap.isNull():
+        return pixmap
+    pixmap = pixmap.scaled(size * 2, size * 2, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    pixmap.setDevicePixelRatio(2.0)
+    return pixmap
+
+
 def get_cpu_pixmap(size: int = 13) -> QPixmap:
     return get_svg_pixmap(CPU_SVG, size, size)
 

@@ -8,7 +8,13 @@ Uses compact time units (d, h, m, 5H).
 import os
 import json
 import time
-from datetime import datetime, timedelta
+import hashlib
+import math
+import tempfile
+from pathlib import Path
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Dict, Any, Optional, List
 import requests
 
@@ -62,6 +68,8 @@ class CodexUsageClient:
         self._auth_mtime: float = 0
         self._access_token: Optional[str] = None
         self._account_id: Optional[str] = None
+        self._credential_identity = None
+        self._retry_at = 0.0
 
         self.session = requests.Session()
         adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=1)
@@ -73,44 +81,29 @@ class CodexUsageClient:
         If auth.json is missing tokens (e.g. CC Switch swapped to third-party proxy),
         fall back to CC Switch SQLite database (~/.cc-switch/cc-switch.db).
         """
-        # 1. First try reading auth.json
-        if os.path.exists(self.auth_path):
-            try:
-                mtime = os.path.getmtime(self.auth_path)
-                if mtime != self._auth_mtime or not self._access_token:
-                    with open(self.auth_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    
-                    tokens = data.get("tokens", {})
-                    token = tokens.get("access_token")
-                    acct_id = tokens.get("account_id")
-                    if token:
-                        self._access_token = token
-                        self._account_id = acct_id
-                        self._auth_mtime = mtime
-                        self.last_error = None
-                        return True
-                    else:
-                        # auth.json exists but has no valid access_token (swapped by CC Switch)
-                        self._access_token = None
-                elif self._access_token:
-                    # Token already active and file has not changed
-                    return True
-            except Exception:
-                pass
-            
-        # 2. If token not in auth.json, fallback to CC Switch database
-        fb = self._get_fallback_tokens_from_cc_switch()
-        if fb:
-            self._access_token, self._account_id = fb
+        self._access_token = None
+        self._account_id = None
+        self._auth_mtime = 0
+        try:
+            with open(self.auth_path, "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            tokens = data.get("tokens") or {}
+            if tokens.get("access_token"):
+                self._access_token = tokens["access_token"]
+                self._account_id = tokens.get("account_id")
+                self._auth_mtime = os.path.getmtime(self.auth_path)
+                self.last_error = None
+                return True
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+
+        fallback = self._get_fallback_tokens_from_cc_switch()
+        if fallback:
+            self._access_token, self._account_id = fallback
             self.last_error = None
             return True
-            
-        if not self._access_token:
-            self.last_error = "未找到有效的 ChatGPT OAuth 凭证 (auth.json 与 CC Switch 均无可用 Token)"
-            return False
-            
-        return True
+        self.last_error = "未找到有效的 ChatGPT OAuth 凭证 (auth.json 与 CC Switch 均无可用 Token)"
+        return False
 
     def _get_fallback_tokens_from_cc_switch(self) -> Optional[tuple]:
         """Attempt to read official OpenAI OAuth tokens from CC Switch local database."""
@@ -119,13 +112,10 @@ class CodexUsageClient:
             return None
         try:
             import sqlite3
-            conn = sqlite3.connect(db_path)
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT settings_config FROM providers WHERE app_type='codex' AND (name LIKE '%Official%' OR name LIKE '%OpenAI%')"
-            )
-            rows = cursor.fetchall()
-            conn.close()
+            with closing(sqlite3.connect(db_path)) as conn:
+                rows = conn.execute(
+                    "SELECT settings_config FROM providers WHERE app_type='codex' AND (name LIKE '%Official%' OR name LIKE '%OpenAI%')"
+                ).fetchall()
             for (settings_raw,) in rows:
                 if not settings_raw:
                     continue
@@ -144,45 +134,113 @@ class CodexUsageClient:
         return None
 
     def refresh_access_token(self) -> bool:
-        """Attempt to refresh OAuth access token using refresh_token against auth.openai.com."""
-        if not os.path.exists(self.auth_path):
-            return False
-        try:
-            with open(self.auth_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            tokens = data.get("tokens", {})
-            rt = tokens.get("refresh_token")
-            if not rt:
-                return False
+        """Refresh once without overwriting a login changed during the request."""
+        from PyQt5.QtCore import QLockFile
 
-            url = "https://auth.openai.com/oauth/token"
-            payload = {
-                "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
-                "grant_type": "refresh_token",
-                "refresh_token": rt,
-            }
-            resp = self.session.post(url, data=payload, timeout=12)
-            if resp.status_code == 200:
-                res_json = resp.json()
-                new_at = res_json.get("access_token")
-                new_rt = res_json.get("refresh_token") or rt
-                new_id = res_json.get("id_token") or tokens.get("id_token")
-                if new_at:
-                    tokens["access_token"] = new_at
-                    tokens["refresh_token"] = new_rt
-                    if new_id:
-                        tokens["id_token"] = new_id
-                    data["tokens"] = tokens
-                    data["last_refresh"] = datetime.utcnow().isoformat() + "Z"
-                    with open(self.auth_path, "w", encoding="utf-8") as f:
-                        json.dump(data, f, indent=2)
-                    self._access_token = new_at
-                    self._auth_mtime = os.path.getmtime(self.auth_path)
-                    self.last_error = None
-                    return True
-        except Exception as e:
-            self.last_error = f"刷新凭证失败: {e}"
-        return False
+        identity = os.path.normcase(os.path.realpath(self.auth_path))
+        lock_name = "widget-auth-" + hashlib.sha256(identity.encode()).hexdigest() + ".lock"
+        lock = QLockFile(os.path.join(tempfile.gettempdir(), lock_name))
+        if not lock.tryLock(0):
+            self.last_error = "登录正在刷新，请稍后重试"
+            return False
+        response = None
+        temporary = None
+        try:
+            path = Path(self.auth_path)
+            snapshot = path.read_bytes()
+            data = json.loads(snapshot)
+            tokens = data.get("tokens") or {}
+            refresh_token = tokens.get("refresh_token")
+            if not refresh_token:
+                return False
+            # A login may have changed after the original usage request failed.
+            current_access = tokens.get("access_token")
+            if current_access and self._access_token and current_access != self._access_token:
+                return self.reload_auth_if_needed()
+            response = self.session.post(
+                "https://auth.openai.com/oauth/token",
+                data={"client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+                      "grant_type": "refresh_token", "refresh_token": refresh_token}, timeout=12)
+            if response.status_code != 200:
+                self.last_error = f"登录刷新未完成 ({response.status_code})"
+                return False
+            result = response.json()
+            access_token = result.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
+                self.last_error = "登录刷新返回格式异常"
+                return False
+            tokens["access_token"] = access_token
+            tokens["refresh_token"] = result.get("refresh_token") or refresh_token
+            if result.get("id_token"):
+                tokens["id_token"] = result["id_token"]
+            data["tokens"] = tokens
+            data["last_refresh"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=".widget-auth-", suffix=".tmp", delete=False) as stream:
+                temporary = stream.name
+                json.dump(data, stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if path.read_bytes() != snapshot:
+                # External login tools do not share our lock. Keep their newer file.
+                return self.reload_auth_if_needed()
+            os.replace(temporary, path)
+            temporary = None
+            self._access_token = access_token
+            self._account_id = tokens.get("account_id")
+            self._auth_mtime = path.stat().st_mtime
+            self.last_error = None
+            return True
+        except (OSError, ValueError, AttributeError, TypeError, requests.RequestException):
+            self.last_error = "登录刷新未完成，请稍后重试或重新登录"
+            return False
+        finally:
+            if response is not None:
+                response.close()
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            lock.unlock()
+
+    def _cached_failure(self, error, plan_type):
+        self.last_error = error
+        retry = {"retry_at": self._retry_at} if self._retry_at else {}
+        if self.cached_data:
+            return {**self.cached_data, "stale": True, "error": error, "warning": error, **retry}
+        return {"success": False, "error": error, "plan_type": plan_type, **retry}
+
+    def _retry_delay(self, response):
+        value = response.headers.get("Retry-After", "")
+        try:
+            delay = float(value)
+        except (ValueError, TypeError):
+            try:
+                delay = parsedate_to_datetime(value).timestamp() - time.time()
+            except (ValueError, TypeError, OverflowError, AttributeError):
+                delay = 60
+        if not math.isfinite(delay):
+            delay = 60
+        return min(86400, max(1, delay))
+
+    def _usage_response(self, response):
+        if response.status_code == 200:
+            parsed = self._parse_response(response.json())
+            self.last_error = None
+            self._retry_at = 0
+            self.cached_data = parsed
+            self.last_fetch_time = time.time()
+            return parsed
+        if response.status_code == 401:
+            self._access_token = None
+            self._auth_mtime = 0
+            self.last_error = "登录凭证失效 (401)"
+            return {"success": False, "error": self.last_error, "plan_type": "未登录"}
+        if response.status_code == 429:
+            self._retry_at = time.time() + self._retry_delay(response)
+            return self._cached_failure("请求频繁 (429)，等待重试", "限频")
+        return self._cached_failure(f"API 错误 ({response.status_code})", "错误")
 
     def fetch_usage(self, force: bool = False, timeout: int = 15) -> Dict[str, Any]:
         """
@@ -190,10 +248,10 @@ class CodexUsageClient:
         Returns parsed structured dictionary.
         """
         now = time.time()
-        if not force and self.cached_data and (now - self.last_fetch_time < 10):
-            return self.cached_data
-        
         if not self.reload_auth_if_needed():
+            self.cached_data = None
+            self._credential_identity = None
+            self._retry_at = 0
             return {
                 "success": False,
                 "error": self.last_error or "未认证",
@@ -204,6 +262,17 @@ class CodexUsageClient:
                 "weekly_window": None,
                 "reset_credits": 0,
             }
+
+        identity = (self._account_id, self._access_token)
+        if identity != self._credential_identity:
+            self.cached_data = None
+            self.last_fetch_time = 0
+            self._retry_at = 0
+            self._credential_identity = identity
+        if now < self._retry_at:
+            return self._cached_failure("请求频繁 (429)，等待重试", "限频")
+        if not force and self.cached_data and now - self.last_fetch_time < 10:
+            return self.cached_data
         
         url = "https://chatgpt.com/backend-api/wham/usage"
         headers = {
@@ -214,65 +283,54 @@ class CodexUsageClient:
         if self._account_id:
             headers["ChatGPT-Account-Id"] = self._account_id
 
+        resp = None
+        retry_resp = None
         try:
             resp = self.session.get(url, headers=headers, timeout=timeout)
-            if resp.status_code == 200:
-                raw = resp.json()
-                self.last_error = None
-                parsed = self._parse_response(raw)
-                self.cached_data = parsed
-                self.last_fetch_time = now
-                return parsed
-            elif resp.status_code == 401:
+            if resp.status_code == 401:
                 # Try refreshing token once if 401 occurs
+                resp.close()
+                resp = None
                 if self.refresh_access_token():
                     headers["Authorization"] = f"Bearer {self._access_token}"
+                    self._credential_identity = (self._account_id, self._access_token)
+                    self.cached_data = None
+                    self.last_fetch_time = 0
+                    headers.pop("ChatGPT-Account-Id", None)
+                    if self._account_id:
+                        headers["ChatGPT-Account-Id"] = self._account_id
                     retry_resp = self.session.get(url, headers=headers, timeout=timeout)
-                    if retry_resp.status_code == 200:
-                        raw = retry_resp.json()
-                        self.last_error = None
-                        parsed = self._parse_response(raw)
-                        self.cached_data = parsed
-                        self.last_fetch_time = now
-                        return parsed
+                    return self._usage_response(retry_resp)
 
                 self.last_error = "登录凭证失效 (401)"
                 self._access_token = None
                 self._auth_mtime = 0
                 return {"success": False, "error": self.last_error, "plan_type": "未登录"}
-            elif resp.status_code == 429:
-                self.last_error = "请求频繁 (429)"
-                if self.cached_data:
-                    return self.cached_data
-                return {"success": False, "error": self.last_error, "plan_type": "限频"}
-            else:
-                self.last_error = f"API 错误 ({resp.status_code})"
-                if self.cached_data:
-                    return self.cached_data
-                return {"success": False, "error": self.last_error, "plan_type": "错误"}
+            return self._usage_response(resp)
         except (requests.exceptions.Timeout, requests.exceptions.RequestException) as e:
             # Quick 1-time retry for transient network / proxy hiccup
+            if resp is not None:
+                resp.close()
+                resp = None
+            if retry_resp is not None:
+                retry_resp.close()
+                retry_resp = None
             try:
                 time.sleep(0.5)
                 retry_resp = self.session.get(url, headers=headers, timeout=timeout)
-                if retry_resp.status_code == 200:
-                    raw = retry_resp.json()
-                    self.last_error = None
-                    parsed = self._parse_response(raw)
-                    self.cached_data = parsed
-                    self.last_fetch_time = now
-                    return parsed
+                return self._usage_response(retry_resp)
             except Exception:
                 pass
 
-            err_str = "网络超时" if isinstance(e, requests.exceptions.Timeout) else f"请求失败: {e}"
-            self.last_error = err_str
-            if self.cached_data:
-                res = dict(self.cached_data)
-                res["stale"] = True
-                res["warning"] = self.last_error
-                return res
-            return {"success": False, "error": self.last_error, "plan_type": "超时" if "超时" in err_str else "异常"}
+            err_str = "网络超时" if isinstance(e, requests.exceptions.Timeout) else "网络请求失败"
+            return self._cached_failure(err_str, "超时" if "超时" in err_str else "异常")
+        except (ValueError, TypeError, AttributeError):
+            return self._cached_failure("额度接口返回格式异常", "异常")
+        finally:
+            if resp is not None:
+                resp.close()
+            if retry_resp is not None:
+                retry_resp.close()
 
     def _parse_window(self, win: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """Helper to parse a rate limit window object."""
@@ -365,6 +423,8 @@ class CodexUsageClient:
             "has_credits": has_credits,
             "balance": balance,
             "fetch_time": datetime.now().strftime("%H:%M:%S"),
+            "fetched_at": time.time(),
+            "account_key": hashlib.sha256(str(self._account_id or self._access_token or "unknown").encode()).hexdigest(),
         }
 
 
