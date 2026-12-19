@@ -105,7 +105,7 @@ Collectors reuse SSH connections, batch process-owner queries, and reconnect aft
 
 ## Install and run
 
-Requires Windows 10 / 11 and Python 3.8 or newer. Battery availability depends on the properties exposed by each device to Windows. Remote GPU monitoring requires `nvidia-smi`, and Linux host monitoring requires `python3`.
+Requires Windows 10 / 11 and Python 3.10 or newer. The Windows regression suite runs on Python 3.13. Battery availability depends on the properties exposed by each device to Windows. Remote GPU monitoring requires `nvidia-smi`, and Linux host monitoring requires `python3`.
 
 ```powershell
 git clone https://github.com/Tison6/codex-usage-floating-widget.git
@@ -115,6 +115,8 @@ python main.py
 ```
 
 Use `run.bat` or `run_silent.vbs` for background startup and `run_debug.bat` for startup diagnostics. Preferences are available from the context menu, including Windows autostart.
+
+Fingerprint sampling goes directly to your configured model provider. Dubias supplies only the reference data, which the app caches under `%LOCALAPPDATA%\DesktopBatteryCodexWidget\lmfpd`. The app checks for an update on the first fingerprint run after six hours and keeps the cached reference if the refresh fails.
 
 ## Local configuration
 

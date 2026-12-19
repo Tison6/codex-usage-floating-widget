@@ -149,7 +149,7 @@ IQ 旧图片清理后继续保留答案、逐题评分、复核版本和结论�
 
 ## 安装与启动
 
-需要 Windows 10 / 11 和 Python 3.8 或更高版本。蓝牙电量读取依赖设备向 Windows 提供的电量属性。远程 GPU 采集需要服务器安装 `nvidia-smi`，Linux 主机资源采集需要 `python3`。
+需要 Windows 10 / 11 和 Python 3.10 或更高版本。Windows 回归使用 Python 3.13。蓝牙电量读取依赖设备向 Windows 提供的电量属性。远程 GPU 采集需要服务器安装 `nvidia-smi`，Linux 主机资源采集需要 `python3`。
 
 ```powershell
 git clone https://github.com/Tison6/codex-usage-floating-widget.git
@@ -193,8 +193,6 @@ GPU 服务器配置使用 `id`、`name`、`ip`、`port`、`user` 和 `key_path`�
 ## 数据与截图
 
 成功的完整行情按服务、账号身份摘要和模型原子保存在 `data/pelican_cache/market_snapshots/`；刷新失败不覆盖最后成功数据。重启断网可回退旧数据，保留采样时间，并继续阻止旧行情参与新鲜自动决策。采集新参考模型需先在设置中选择并成功刷新。TTFT 列显示官网用户首字耗时。具体模型的 6h 成功率来自模型时窗汇总。官网另有分组级的 6h 端到端探测可用率，使用独立字段。
-
-进阶排名、调参和36点验证稳定性研究改由[AIHub 网页增强脚本](../aihub-group-dropdown-sort/research/README.md)承接，桌面不增加研究按钮或自动 HTML 导出。网页与桌面使用各自的本地缓存；网页实验不修改正式自动切组排序。完整方案及接续任务见[主管理计划](../PROJECT_MANAGEMENT_PLAN_20261208.md)。
 
 「历史与空间」可查看数据库路径、占用、覆盖日期和清理预览。自动维护默认关闭，开启后按日运行。默认保留 AIHub 指标与查询记录、GPU 明细、自动 IQ 图片各 30 天，GPU 汇总 180 天，手动 IQ 图片 90 天，各项可修改。GPU 旧明细先按设备、用户与连续占用段汇总并核对样本数，再在同一事务中清理。IQ 固定保留及运行中的记录受保护，检测结论与切组记录继续保存。
 

@@ -55,8 +55,9 @@ class KeyRoleTests(unittest.TestCase):
                        "aihub_candidate_pool": "displayed"}
         self.settings.pop("mode", None)
         rows = [{"group_id": group, "code": f"S00{group}-Pro", "is_online": True,
-                 "effective_multiplier": multiplier}
-                for group, multiplier in ((1, 0.1), (2, 0.08), (3, 0.2))]
+                 "effective_multiplier": multiplier, "reference_model": self.settings["reference_model"],
+                 "effective_input_price_by_range": {"1h": price}}
+                for group, multiplier, price in ((1, 0.1, 0.50), (2, 0.08, 0.40), (3, 0.2, 1.00))]
         self.snapshot = {"success": True, "fetched_at": time.time(), "all_providers": rows,
                          "monitored_providers": rows[:]}
         self.probe = Mock(return_value=SVG)

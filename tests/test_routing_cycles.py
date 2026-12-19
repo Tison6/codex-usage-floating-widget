@@ -364,8 +364,10 @@ class RoutingCycleTests(unittest.TestCase):
 
     def test_six_hour_coverage_runs_during_high_frequency_when_keys_are_idle(self):
         self.usage.activity.return_value = {"count_10m": 1, "count_30m": 1}
+        main_price = self.rows[3]["effective_input_price_by_range"]["1h"]
         for row in self.rows.values():
             row["effective_multiplier"] = self.rows[3]["effective_multiplier"]
+            row["effective_input_price_by_range"]["1h"] = main_price
 
         first_status = self.cycle()
         self.assertEqual(self.api.bindings[20], 3)

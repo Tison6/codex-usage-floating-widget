@@ -1771,8 +1771,17 @@ class AutomationEngine:
             decision["expires"] = status["standby_expires"]
         decision.update(rollback_context or {})
         previous = self.store.decisions(scope, 1)
-        signature = lambda row: {k: v for k, v in row.items() if k not in (
-            "at", "earliest", "id", "last_seen", "repeats", "simulation")}
+        def signature(row):
+            fields = {key: value for key, value in row.items() if key not in (
+                "at", "earliest", "id", "last_seen", "repeats", "simulation")}
+            if isinstance(fields.get("price_evidence"), dict):
+                # A refreshed timestamp alone does not change the recommendation.
+                fields["price_evidence"] = {
+                    key: value for key, value in fields["price_evidence"].items()
+                    if key != "observed_at"
+                }
+            return fields
+
         if not previous or signature(previous[0]) != signature(decision):
             self.store.invalidate_decisions(scope, "新的决策已生成", now, "superseded")
             decision["id"] = self.store.record_decision(scope, decision)

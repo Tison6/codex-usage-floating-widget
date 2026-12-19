@@ -377,11 +377,14 @@ class WindowLifecycleTests(unittest.TestCase):
         self.addCleanup(sip.delete, widget)
         widget.show()
         loop = QEventLoop()
+        deadline = QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
         scales = []
 
         def record_probe():
             scales.append(widget.mini_scale)
-            if len(scales) == 3:
+            if not widget._display_update_timer.isActive():
                 loop.quit()
 
         widget._display_update_timer.timeout.connect(record_probe)
@@ -389,8 +392,9 @@ class WindowLifecycleTests(unittest.TestCase):
                 patch("ui.floating_widget.native_window_dpi", return_value=144):
             widget._schedule_display_update()
             widget._schedule_display_update()
-            QTimer.singleShot(1000, loop.quit)
+            deadline.start(2000)
             loop.exec_()
+            deadline.stop()
             self.assertEqual(len(scales), 3)
             for scale in scales:
                 self.assertAlmostEqual(scale, 1.8)
@@ -398,7 +402,9 @@ class WindowLifecycleTests(unittest.TestCase):
             widget.reported_dpr = 1.5
             widget._check_display_recovery()
             self.assertTrue(widget._display_update_timer.isActive())
-            QTest.qWait(100)
+            deadline.start(2000)
+            loop.exec_()
+            deadline.stop()
             self.assertAlmostEqual(widget.mini_scale, 1.2)
             self.assertFalse(widget._display_update_timer.isActive())
             widget._closing = True
