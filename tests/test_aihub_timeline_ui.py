@@ -99,13 +99,19 @@ class AIHubTimelineUITests(unittest.TestCase):
         self.app.processEvents()
         return canvas
 
-    def dialog(self, automation=None):
-        dialog = AIHubHistoryDialog(self.client, PROVIDER["code"], automation=automation)
+    def dialog(self, automation=None, synchronous_timeline=False):
+        if synchronous_timeline:
+            with patch("ui.history_timeline_dialog.BackgroundTask.start", autospec=True) as start:
+                start.side_effect = lambda task: task.completed.emit(task.work(), "")
+                dialog = AIHubHistoryDialog(self.client, PROVIDER["code"], automation=automation)
+        else:
+            dialog = AIHubHistoryDialog(self.client, PROVIDER["code"], automation=automation)
         dialog.show()
-        for _ in range(100):
-            QTest.qWait(5)
-            if dialog._timeline_task is None:
-                break
+        if not synchronous_timeline:
+            for _ in range(100):
+                QTest.qWait(5)
+                if dialog._timeline_task is None:
+                    break
         self.assertIsNone(dialog._timeline_task)
         return dialog
 
@@ -266,7 +272,7 @@ class AIHubTimelineUITests(unittest.TestCase):
         QTest.qWait(50)
 
     def test_banner_dropdown_title_and_legend_include_official_images(self):
-        dialog = self.dialog()
+        dialog = self.dialog(synchronous_timeline=True)
         self.assertEqual(dialog.combo_provider.currentText(), "🟢🔴🔴 S108-Mix")
         self.assertIn("官网图片审核 · 降质", dialog.combo_provider.currentData(Qt.ToolTipRole))
         banner = plain_text(dialog.lbl_banner_info.text())
