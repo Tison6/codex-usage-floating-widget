@@ -117,6 +117,7 @@ class BackgroundTask(QObject):
     def __init__(self, work, parent=None):
         super().__init__(parent)
         self.work = work
+        self._worker_thread = None
 
     def start(self):
         def run():
@@ -129,7 +130,8 @@ class BackgroundTask(QObject):
                 self.completed.emit(result, error)
             except RuntimeError:
                 pass
-        threading.Thread(target=run, name="aihub-automation", daemon=True).start()
+        self._worker_thread = threading.Thread(target=run, name="aihub-automation", daemon=True)
+        self._worker_thread.start()
 
 
 class AutomationController(QObject):

@@ -19,6 +19,7 @@ from core.aihub_client import AIHubClient
 from core.aihub_automation import AutomationStore
 from core.config_manager import ConfigManager
 from tests.test_manual_iq_gallery import GalleryController
+from ui.aihub_automation import BackgroundTask
 from ui.history_timeline_dialog import (
     AIHubHistoryDialog, COLOR_EMPTY, COLOR_NO_DATA, COLOR_PASSED, COLOR_WRONG,
     TimelineCanvas,
@@ -85,6 +86,13 @@ class AIHubTimelineUITests(unittest.TestCase):
         self.client.get_provider_timeline_data.return_value = timeline()
 
     def tearDown(self):
+        for _ in range(3):
+            for widget in self.app.topLevelWidgets():
+                for task in widget.findChildren(BackgroundTask):
+                    worker = task._worker_thread
+                    if worker is not None and worker.is_alive():
+                        worker.join(timeout=5)
+            self.app.processEvents()
         for widget in self.app.topLevelWidgets():
             widget.close()
             widget.deleteLater()
