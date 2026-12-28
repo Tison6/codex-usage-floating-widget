@@ -7,9 +7,9 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QDialog
 
 from core.config_manager import ConfigManager
 from core.aihub_automation import options, scope_for
@@ -131,8 +131,10 @@ class ProviderRatingTests(unittest.TestCase):
                                     "candidate_pool": "top10_featured"})
             self.assertEqual(view._aihub_rows[0]["code"], "S000")
 
-            def set_weights():
-                dialog = view.findChild(RankingDialog)
+            opened_dialogs = []
+
+            def apply_weights(dialog):
+                opened_dialogs.append(dialog)
                 self.assertEqual(sum(len(row) for row in dialog.inputs.values()), 24)
                 for key in DEFAULT_WEIGHTS:
                     for number in dialog.inputs[key].values():
@@ -141,9 +143,12 @@ class ProviderRatingTests(unittest.TestCase):
                 dialog.inputs["tps"]["7d"].setValue(100)
                 self.assertTrue(dialog.apply_button.isEnabled())
                 dialog.apply_button.click()
+                return QDialog.Accepted
 
-            QTimer.singleShot(0, set_weights)
-            view.btn_aihub_rank.click()
+            with patch.object(RankingDialog, "exec_", apply_weights):
+                view.btn_aihub_rank.click()
+
+            dialog = opened_dialogs[0]
             self.assertEqual(view._aihub_rows[0]["code"], "S011")
             self.assertIn("排序分", view._aihub_rows[0]["name"].toolTip())
             self.assertEqual(view._aihub_data["candidate_providers"], rows[:1:-1] + rows[:1])
