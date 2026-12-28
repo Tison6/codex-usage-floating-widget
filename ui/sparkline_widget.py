@@ -41,6 +41,7 @@ class QuotaSparklineWidget(QWidget):
 
     def set_series_data(self, series: List[Dict[str, Any]]):
         """Draw multiple weekly quota curves on the existing chart grid."""
+        self.analysis_data = {}
         self.series_data = [item for item in series if item.get("points")]
         self.update()
 
@@ -92,12 +93,10 @@ class QuotaSparklineWidget(QWidget):
             painter.setPen(v_pen)
             painter.drawLine(QPointF(x_d, pad_t), QPointF(x_d, pad_t + chart_h))
 
-        # 5. Ideal Baseline (副对角线虚线: (0, 100%) -> (7d, 0%))
+        # Ideal pace: 100% remaining at the start, 0% at reset.
         ideal_pen = QPen(QColor(156, 163, 175, 140), 1.2, Qt.DashLine)
         painter.setPen(ideal_pen)
-        p_ideal_start = QPointF(pad_l, pad_t)
-        p_ideal_end = QPointF(pad_l + chart_w, pad_t + chart_h)
-        painter.drawLine(p_ideal_start, p_ideal_end)
+        painter.drawLine(QPointF(pad_l, pad_t), QPointF(pad_l + chart_w, pad_t + chart_h))
 
         # 6. Actual Usage Curve
         curve_points: List[Tuple[float, float]] = self.analysis_data.get("curve_points", [])
@@ -145,15 +144,18 @@ class QuotaSparklineWidget(QWidget):
                 painter.setBrush(self.accent.lighter(155))
                 painter.drawEllipse(last_pt, 2.2, 2.2)
 
-        # 7. Bottom Day Ticks (1d, 2d, 3d, 4d, 5d, 6d, 7d)
+        # 7. Bottom axis labels
         font = pixel_font("Segoe UI", max(5, int(round(7 * self.scale))))
         painter.setFont(font)
         painter.setPen(QColor(156, 163, 175, 160))
         
         y_text = h - 3.0
-        days = self.analysis_data.get("window_seconds", 604800) / 86400
         for fraction in (0.0, 1 / 3, 2 / 3, 1.0):
-            text = f"{max(1, round(days * fraction))}d"
+            if self.series_data:
+                text = f"{round(fraction * 7)}d"
+            else:
+                days = self.analysis_data.get("window_seconds", 604800) / 86400
+                text = f"{max(1, round(days * fraction))}d"
             x = pad_l + chart_w * fraction - painter.fontMetrics().horizontalAdvance(text) * fraction
             painter.drawText(QPointF(x, y_text), text)
 
@@ -181,6 +183,7 @@ class QuotaSparklineWidget(QWidget):
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
         path = QPainterPath()
         path.moveTo(pixel_points[0])
         for point in pixel_points[1:]:

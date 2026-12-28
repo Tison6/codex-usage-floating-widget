@@ -41,6 +41,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "aihub_metric_color_ranges": DEFAULT_METRIC_COLOR_RANGES,
     "bt_interval_sec": 10,
     "codex_interval_sec": 60,
+    "antigravity_interval_sec": 300,
     "codex_quota_enabled": True,
     "claude_quota_enabled": True,
     "claude_interval_sec": 60,

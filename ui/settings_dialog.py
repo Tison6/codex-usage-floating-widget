@@ -302,6 +302,14 @@ class SettingsDialog(QDialog):
         cdx_int_lay.addStretch()
         cdx_int_lay.addWidget(self.spin_cdx_interval)
         lay_int.addLayout(cdx_int_lay)
+
+        ag_int_lay = QHBoxLayout()
+        ag_int_lay.addWidget(QLabel("Antigravity 额度查询间隔 (秒):", grp_int))
+        ag_int_lay.addStretch()
+        self.spin_antigravity_interval = QSpinBox(grp_int)
+        self.spin_antigravity_interval.setRange(20, 600)
+        ag_int_lay.addWidget(self.spin_antigravity_interval)
+        lay_int.addLayout(ag_int_lay)
         
         layout.addWidget(grp_int)
         
@@ -434,6 +442,7 @@ class SettingsDialog(QDialog):
         self.chk_codex_quota.setChecked(self.cfg.get("codex_quota_enabled", True))
         self.spin_bt_interval.setValue(self.cfg.get("bt_interval_sec", 10))
         self.spin_cdx_interval.setValue(self.cfg.get("codex_interval_sec", 60))
+        self.spin_antigravity_interval.setValue(self.cfg.get("antigravity_interval_sec", 300))
         self.edit_auth_path.setText(self.cfg.get("auth_file_path", "~/.codex/auth.json"))
         
         # Scale
@@ -584,6 +593,7 @@ class SettingsDialog(QDialog):
         self.cfg.set("only_connected", self.chk_only_conn.isChecked(), auto_save=False)
         self.cfg.set("bt_interval_sec", self.spin_bt_interval.value(), auto_save=False)
         self.cfg.set("codex_interval_sec", self.spin_cdx_interval.value(), auto_save=False)
+        self.cfg.set("antigravity_interval_sec", self.spin_antigravity_interval.value(), auto_save=False)
         self.cfg.set("auth_file_path", self.edit_auth_path.text().strip(), auto_save=False)
         
         main_py_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")

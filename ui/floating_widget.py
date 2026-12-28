@@ -624,10 +624,10 @@ class FloatingWidget(QWidget):
 
         self.mini_antigravity_icon = QLabel(self.mini_container)
         self.mini_antigravity_icon.setAccessibleName("Antigravity 配额")
-        self.mini_antigravity_icon.setToolTip("Antigravity 周配额")
+        self.mini_antigravity_icon.setToolTip("Antigravity Gemini 5小时与周限额")
         self.mini_antigravity_quota = QLabel("—", self.mini_container)
         self.mini_antigravity_quota.setTextFormat(Qt.RichText)
-        self.mini_antigravity_quota.setToolTip("Antigravity 周配额，Gemini · Claude/GPT")
+        self.mini_antigravity_quota.setToolTip("Antigravity Gemini 5小时与周限额")
         self.mini_antigravity_sep = QLabel("|", self.mini_container)
         self.row2_layout.addWidget(self.mini_antigravity_icon)
         self.row2_layout.addWidget(self.mini_antigravity_quota)
@@ -1281,7 +1281,8 @@ class FloatingWidget(QWidget):
 
         self.antigravity_quota_timer = QTimer(self)
         self.antigravity_quota_timer.timeout.connect(self._refresh_antigravity_async)
-        self.antigravity_quota_timer.start(5 * 60 * 1000)
+        self._apply_antigravity_quota_interval()
+        self.antigravity_quota_timer.start()
         QTimer.singleShot(500, self._refresh_antigravity_async)
 
         # 4. Relay Station timer (Square API & AIHub, every minute)
@@ -2260,6 +2261,10 @@ class FloatingWidget(QWidget):
         finally:
             dialog.deleteLater()
 
+    def _apply_antigravity_quota_interval(self):
+        interval = int(self.cfg.get("antigravity_interval_sec", 300))
+        self.antigravity_quota_timer.setInterval(min(600, max(20, interval)) * 1000)
+
     def _refresh_antigravity_async(self):
         if self._closing or self._antigravity_worker is not None:
             return
@@ -2273,21 +2278,18 @@ class FloatingWidget(QWidget):
         if self._closing:
             return
         self._antigravity_quota_result = result
-        gemini = result.get("gemini") if result.get("success") else None
-        claude_gpt = result.get("claude_gpt") if result.get("success") else None
-        values = [quota_value_markup(pool.get("remaining_percent"))
-                  for pool in (gemini, claude_gpt)
-                  if isinstance(pool, dict) and pool.get("remaining_percent") is not None]
-        if not values:
-            values = [quota_value_markup(None)]
+        five_hour = result.get("gemini_5h") if result.get("success") else None
+        weekly = result.get("gemini_weekly") if result.get("success") else None
+        values = [quota_value_markup((pool or {}).get("remaining_percent"))
+                  for pool in (five_hour, weekly)]
         separator = '<span style="color:#6B7280; font-weight:400"> · </span>'
         self.mini_antigravity_quota.setText(separator.join(values))
         updated_at = result.get("updated_at")
         updated_text = time.strftime("%m-%d %H:%M", time.localtime(updated_at)) if updated_at else "未知"
-        pool_names = [name for name, pool in (("Gemini", gemini), ("Claude/GPT", claude_gpt))
+        pool_names = [name for name, pool in (("Gemini 5小时", five_hour), ("Gemini 周", weekly))
                       if isinstance(pool, dict)]
         pool_description = " · ".join(pool_names) if pool_names else "暂无可用配额"
-        tooltip = f"Antigravity 周配额，{pool_description}<br>数据时间 {updated_text}"
+        tooltip = f"Antigravity Gemini 配额，{pool_description}<br>数据时间 {updated_text}"
         if not result.get("success"):
             tooltip += "<br>" + escape(result.get("error") or "暂无配额数据")
         if result.get("stale"):
@@ -2308,12 +2310,16 @@ class FloatingWidget(QWidget):
         if not result.get("success"):
             view.set_unavailable(result.get("error") or "暂无配额数据")
             return
-        view.update_pools(result.get("gemini"), result.get("claude_gpt"))
+        view.update_pools(
+            result.get("gemini_5h"),
+            result.get("gemini_weekly"),
+            claude_gpt_5h=result.get("claude_gpt_5h"),
+            claude_gpt_weekly=result.get("claude_gpt_weekly"),
+        )
         if result.get("stale"):
             view.status_label.setText(
                 "显示最近一次成功读取的数据。本次刷新失败：" + str(result.get("error") or "未知错误")
             )
-            view.status_label.setStyleSheet("color: #F59E0B;")
             view.status_label.show()
 
     def _on_antigravity_worker_finished(self):
@@ -2374,6 +2380,7 @@ class FloatingWidget(QWidget):
         
         cdx_sec = max(20, int(self.cfg.get("codex_interval_sec", 60)))
         self.codex_timer.setInterval(cdx_sec * 1000)
+        self._apply_antigravity_quota_interval()
 
         for provider, timer in (("codex", self.codex_timer), ("claude", self.claude_timer)):
             if self.cfg.get(provider + "_quota_enabled", True):

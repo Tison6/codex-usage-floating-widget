@@ -14,13 +14,27 @@ import psutil
 LOG = logging.getLogger(__name__)
 _QUOTA_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
 _TRAJECTORIES_PATH = "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories"
+_FIVE_HOUR_SECONDS = 5 * 60 * 60
 _WEEK_SECONDS = 7 * 24 * 60 * 60
+_BUCKET_KEYS = {
+    "gemini-5h": "gemini_5h",
+    "gemini-5-hour": "gemini_5h",
+    "gemini-weekly": "gemini_weekly",
+    "3p-5h": "claude_gpt_5h",
+    "3p-weekly": "claude_gpt_weekly",
+}
+_POOL_WINDOWS = {
+    "gemini_5h": _FIVE_HOUR_SECONDS,
+    "gemini_weekly": _WEEK_SECONDS,
+    "claude_gpt_5h": _FIVE_HOUR_SECONDS,
+    "claude_gpt_weekly": _WEEK_SECONDS,
+}
 _ACTIVE_STATES = {"RUNNING", "BUSY", "CANCELING"}
 _STATUS_KEYS = {"status", "runstatus", "cascaderunstatus", "cascadestatus"}
 
 
 class AntigravityQuotaClient:
-    """Read local weekly quota without sending credentials outside loopback."""
+    """Read Antigravity quota windows from loopback."""
 
     def __init__(self, daemon_dir=None, history_path=None):
         self.daemon_dir = Path(daemon_dir) if daemon_dir else (
@@ -31,12 +45,12 @@ class AntigravityQuotaClient:
         )
 
     def fetch(self):
-        """Fetch weekly pools and retain a bounded local history for the seven-day chart."""
+        """Fetch both quota pools and retain bounded local history."""
         try:
             payload = self._post(_QUOTA_PATH)
-            pools = self._weekly_pools(payload)
+            pools = self._quota_pools(payload)
             if not any(pools.values()):
-                raise ValueError("Antigravity 未返回可识别的周配额")
+                raise ValueError("Antigravity 未返回可识别的配额")
 
             now = int(time.time())
             history = self._load_history()
@@ -44,6 +58,7 @@ class AntigravityQuotaClient:
             for key, bucket in pools.items():
                 if bucket:
                     snapshot[key] = bucket["remaining_percent"]
+                    snapshot[f"{key}_reset_at"] = bucket.get("reset_at")
             history = [point for point in history if point.get("timestamp", 0) >= now - 8 * _WEEK_SECONDS]
             if not history or now - history[-1]["timestamp"] >= 60:
                 history.append(snapshot)
@@ -58,8 +73,7 @@ class AntigravityQuotaClient:
                 "success": True,
                 "source": "Antigravity 本地 Language Server",
                 "updated_at": now,
-                "gemini": self._pool_result(pools["gemini"], history, "gemini", now),
-                "claude_gpt": self._pool_result(pools["claude_gpt"], history, "claude_gpt", now),
+                **self._display_pools(pools, history, now),
             }
         except Exception as exc:
             cached = self._cached_result()
@@ -145,17 +159,12 @@ class AntigravityQuotaClient:
         raise FileNotFoundError("未找到运行中的 Antigravity 本地服务")
 
     @staticmethod
-    def _weekly_pools(payload):
+    def _quota_pools(payload):
         groups = (payload.get("response") or {}).get("groups") or []
-        result = {"gemini": None, "claude_gpt": None}
+        result = dict.fromkeys(_POOL_WINDOWS)
         for group in groups:
             for bucket in group.get("buckets") or []:
-                bucket_id = str(bucket.get("bucketId") or "")
-                target = (
-                    "gemini" if bucket_id == "gemini-weekly"
-                    else "claude_gpt" if bucket_id == "3p-weekly"
-                    else None
-                )
+                target = _BUCKET_KEYS.get(str(bucket.get("bucketId") or ""))
                 if target:
                     try:
                         fraction = float(bucket.get("remainingFraction"))
@@ -170,8 +179,19 @@ class AntigravityQuotaClient:
                     result[target] = {
                         "remaining_percent": round(fraction * 100, 1),
                         "reset_at": reset_at,
+                        "window_seconds": _POOL_WINDOWS[target],
                     }
         return result
+
+    def _display_pools(self, pools, history, now):
+        return {
+            "gemini_5h": pools["gemini_5h"],
+            "gemini_weekly": self._pool_result(pools["gemini_weekly"], history, "gemini_weekly", now, _WEEK_SECONDS),
+            "claude_gpt_5h": pools["claude_gpt_5h"],
+            "claude_gpt_weekly": self._pool_result(
+                pools["claude_gpt_weekly"], history, "claude_gpt_weekly", now, _WEEK_SECONDS,
+            ),
+        }
 
     @staticmethod
     def _timestamp(value):
@@ -184,15 +204,20 @@ class AntigravityQuotaClient:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         return int(parsed.timestamp())
 
-    def _pool_result(self, pool, history, key, now):
+    def _pool_result(self, pool, history, key, now, window_seconds):
         if not pool:
             return None
-        start = now - _WEEK_SECONDS
+        reset_at = pool.get("reset_at")
+        if reset_at is None:
+            return {**pool, "curve_points": []}
+        start = reset_at - window_seconds
         points = [
-            (max(0.0, min(1.0, (int(item["timestamp"]) - start) / _WEEK_SECONDS)),
+            (max(0.0, min(1.0, (int(item["timestamp"]) - start) / window_seconds)),
              float(item[key]))
             for item in history
-            if key in item and start <= int(item.get("timestamp", 0)) <= now
+            if key in item
+            and item.get(f"{key}_reset_at") == reset_at
+            and start <= int(item.get("timestamp", 0)) <= min(now, reset_at)
         ]
         return {
             **pool,
@@ -210,10 +235,17 @@ class AntigravityQuotaClient:
                     if not isinstance(point, dict) or type(point.get("timestamp")) is not int:
                         continue
                     clean = {"timestamp": point["timestamp"]}
-                    for key in ("gemini", "claude_gpt"):
+                    for key in _POOL_WINDOWS:
                         percent = point.get(key)
+                        if key == "gemini_weekly" and key not in point:
+                            percent = point.get("gemini")
+                        elif key == "claude_gpt_weekly" and key not in point:
+                            percent = point.get("claude_gpt")
                         if type(percent) in (int, float) and 0 <= percent <= 100:
                             clean[key] = percent
+                            reset_at = point.get(f"{key}_reset_at")
+                            if type(reset_at) is int:
+                                clean[f"{key}_reset_at"] = reset_at
                     if len(clean) > 1:
                         history.append(clean)
                 return sorted(history, key=lambda point: point["timestamp"])
@@ -247,18 +279,18 @@ class AntigravityQuotaClient:
         timestamp = int(latest.get("timestamp", 0))
         if not timestamp:
             return None
-        pools = {
-            "gemini": ({"remaining_percent": latest["gemini"], "reset_at": None}
-                       if "gemini" in latest else None),
-            "claude_gpt": ({"remaining_percent": latest["claude_gpt"], "reset_at": None}
-                           if "claude_gpt" in latest else None),
-        }
+        pools = {}
+        for key, window_seconds in _POOL_WINDOWS.items():
+            pools[key] = ({
+                "remaining_percent": latest[key],
+                "reset_at": latest.get(f"{key}_reset_at"),
+                "window_seconds": window_seconds,
+            } if key in latest else None)
         return {
             "success": any(pools.values()),
             "source": "本地缓存",
             "updated_at": timestamp,
-            "gemini": self._pool_result(pools["gemini"], history, "gemini", int(time.time())),
-            "claude_gpt": self._pool_result(pools["claude_gpt"], history, "claude_gpt", int(time.time())),
+            **self._display_pools(pools, history, int(time.time())),
         }
 
     @classmethod

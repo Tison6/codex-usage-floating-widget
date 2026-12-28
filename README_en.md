@@ -31,7 +31,7 @@ Activity detection reads local session state. Older Claude Code sessions fall ba
 ## Quotas and battery levels
 
 - Separate Claude Code and ChatGPT / Codex quota cards with plan, remaining allowance, reset countdown, trends, and exhaustion estimates based on local samples.
-- Antigravity shows remaining weekly quota for Gemini and Claude/GPT. Its icon appears before the bold, color-coded quota values on the capsule’s second row. The expanded dashboard shows both seven-day trends. History starts with the first local sample.
+- The capsule shows Gemini’s five-hour and weekly Antigravity limits. The expanded dashboard shows both Gemini and Claude/GPT limits with individual reset countdowns. One chart plots both unfilled weekly remaining-quota curves against each pool’s own reset cycle. The descending gray dashed line marks a steady usage pace. Change the quota polling interval in Preferences → Refresh Frequency. It defaults to 300 seconds, and changes apply when saved.
 - Prediction text follows the corresponding progress bar color.
 - Reads local login files and supports credentials managed by CC Switch. Claude Desktop and Claude Code can have different login states, so sign in to Claude Code first.
 - Retains the last successful quota reading during network failures, shows the failure, and backs off retries.
